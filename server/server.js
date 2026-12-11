@@ -280,6 +280,7 @@ function logFlights(acArray) {
     todayHourly  = new Array(24).fill(0);
     todayNewRoutes = [];
     todayVisitors.clear();
+    stats.uniqueClients.clear();
     todayDate    = ds;
     loadTodayLog(ds);
   }
@@ -822,6 +823,17 @@ if (!knownRoutesBootstrapped) {
   } catch { /* no reports dir yet */ }
 }
 
+// Railway's edge appends the real client IP as the last X-Forwarded-For entry;
+// earlier entries are whatever the client sent and can be forged.
+function clientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  const last = xff ? xff.split(',').pop().trim() : '';
+  return req.headers['cf-connecting-ip'] || last || req.socket.remoteAddress || '?';
+}
+
+const MAX_UNIQUE_CLIENTS   = 10000;
+const MAX_DEVICE_HEARTBEATS = 50;
+
 let   proxyEnabled = true; // ← soft on/off toggle
 
 const startTime = Date.now();
@@ -1052,7 +1064,7 @@ app.use(rateLimit({
   max: 100,
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req) => req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip,
+  keyGenerator: clientIp,
 }));
 
 // ── Web app visitor beacon ────────────────────────────────────────────
@@ -1062,7 +1074,7 @@ app.use(rateLimit({
 app.post('/visit', (req, res) => {
   const origin = req.get('origin');
   if (!ALLOWED_ORIGINS.includes(origin)) return res.sendStatus(204);
-  const ip = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?';
+  const ip = clientIp(req);
   const hash = crypto.createHash('sha256').update(VISITOR_SALT + ip).digest('hex');
   todayVisitors.add(hash);
   todayLogDirty = true;
@@ -1073,7 +1085,7 @@ app.post('/visit', (req, res) => {
 app.post('/proxy/toggle', (req, res) => {
   if (requireAdmin(req, res)) return;
   proxyEnabled = !proxyEnabled;
-  addLog({ type: 'SYS', client: req.headers['x-forwarded-for'] || req.socket.remoteAddress, key: 'proxy ' + (proxyEnabled ? 'ENABLED' : 'DISABLED') });
+  addLog({ type: 'SYS', client: clientIp(req), key: 'proxy ' + (proxyEnabled ? 'ENABLED' : 'DISABLED') });
   res.json({ enabled: proxyEnabled });
 });
 
@@ -1310,7 +1322,7 @@ app.get('/status/full', async (req, res) => {
 
 // ── Flights proxy ─────────────────────────────────────────────────────
 app.get('/flights', async (req, res) => {
-  const client = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?';
+  const client = clientIp(req);
 
   if (!proxyEnabled) {
     addLog({ type: 'ERR', client, error: 'proxy disabled' });
@@ -1335,7 +1347,7 @@ app.get('/flights', async (req, res) => {
 
   stats.totalRequests++;
   stats.peakHour[new Date().getHours()]++;
-  stats.uniqueClients.add(client);
+  if (stats.uniqueClients.size < MAX_UNIQUE_CLIENTS) stats.uniqueClients.add(client);
 
   if (hit && (now - hit.timestamp) < CACHE_MS) {
     stats.cacheHits++;
@@ -1493,12 +1505,15 @@ app.get('/peak', (req, res) => {
 // ── Device heartbeat ────────────────────────────────────────────────
 const deviceHeartbeats = new Map();
 
-app.post('/device/heartbeat', express.json(), (req, res) => {
+app.post('/device/heartbeat', express.json({ limit: '4kb' }), (req, res) => {
   const { device, fw, heap, uptime, rssi, flights, source, location } = req.body || {};
   if (!device) return res.status(400).json({ error: 'missing device' });
+  if (!deviceHeartbeats.has(device) && deviceHeartbeats.size >= MAX_DEVICE_HEARTBEATS) {
+    deviceHeartbeats.delete(deviceHeartbeats.keys().next().value);
+  }
   deviceHeartbeats.set(device, {
     fw, heap, uptime, rssi, flights, source, location,
-    ts: Date.now(), ip: req.headers['x-forwarded-for'] || req.socket.remoteAddress,
+    ts: Date.now(), ip: clientIp(req),
   });
   res.json({ ok: true });
 });
@@ -1748,11 +1763,11 @@ app.get('/weather', async (req, res) => {
   const hit = cache.get(key);
 
   if (hit && (now - hit.timestamp) < WEATHER_CACHE_MS) {
-    addLog({ type: 'HIT', client: req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?', key });
+    addLog({ type: 'HIT', client: clientIp(req), key });
     return res.json(hit.data);
   }
 
-  const client = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?';
+  const client = clientIp(req);
 
   if (!inFlight.has(key)) {
     const promise = (async () => {
