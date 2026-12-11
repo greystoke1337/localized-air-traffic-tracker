@@ -1321,6 +1321,27 @@ app.get('/status/full', async (req, res) => {
 });
 
 // ── Flights proxy ─────────────────────────────────────────────────────
+// With ?limit=N, return only the N closest airborne aircraft so small
+// devices (Echo) get a payload that fits their buffers in busy skies.
+const MAX_FLIGHT_LIMIT = 200;
+function parseFlightLimit(raw) {
+  const n = parseInt(raw, 10);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.min(n, MAX_FLIGHT_LIMIT);
+}
+
+function limitFlights(data, lat, lon, limit) {
+  if (!limit || !Array.isArray(data.ac)) return data;
+  const la = parseFloat(lat), lo = parseFloat(lon);
+  const ac = data.ac
+    .filter(a => typeof a.lat === 'number' && typeof a.lon === 'number' && a.alt_baro !== 'ground')
+    .map(a => ({ a, d: haversine(la, lo, a.lat, a.lon) }))
+    .sort((x, y) => x.d - y.d)
+    .slice(0, limit)
+    .map(x => x.a);
+  return { ...data, ac };
+}
+
 app.get('/flights', async (req, res) => {
   const client = clientIp(req);
 
@@ -1342,6 +1363,7 @@ app.get('/flights', async (req, res) => {
   if (coordErr) return res.status(400).json({ error: coordErr });
 
   const key = bucketKey(lat, lon, radius);
+  const limit = parseFlightLimit(req.query.limit);
   const now  = Date.now();
   const hit  = cache.get(key);
 
@@ -1353,7 +1375,7 @@ app.get('/flights', async (req, res) => {
     stats.cacheHits++;
     addLog({ type: 'HIT', client, key });
     enrichRoutes(hit.data);
-    return res.json(hit.data);
+    return res.json(limitFlights(hit.data, lat, lon, limit));
   }
 
   if (!inFlight.has(key)) {
@@ -1429,23 +1451,14 @@ app.get('/flights', async (req, res) => {
     promise.finally(() => inFlight.delete(key)).catch(() => {});
   }
 
-  const limit = req.query.limit ? parseInt(req.query.limit, 10) : null;
-
   try {
     const data = await inFlight.get(key);
-    if (limit && Array.isArray(data.ac)) {
-      return res.json({ ...data, ac: data.ac.slice(0, limit) });
-    }
-    return res.json(data);
+    return res.json(limitFlights(data, lat, lon, limit));
   } catch (e) {
     stats.errors++; errorBuckets[errorBucketIdx]++;
     if (hit) {
       addLog({ type: 'HIT', client, key: key + ' (stale fallback)' });
-      const data = hit.data;
-      if (limit && Array.isArray(data.ac)) {
-        return res.json({ ...data, ac: data.ac.slice(0, limit) });
-      }
-      return res.json(data);
+      return res.json(limitFlights(hit.data, lat, lon, limit));
     }
     res.status(502).json({ error: 'Flight data temporarily unavailable' });
   }
@@ -2722,7 +2735,7 @@ if (require.main === module) {
 module.exports = {
   app, cache, inFlight, routeCache, knownRoutes, stats, requestLog, todayVisitors,
   haversine, airlineName, airlinePrefix, airportName,
-  formatRouteString, enrichRoutes, validateCoord, escapeHtml, formatUptime,
+  formatRouteString, enrichRoutes, validateCoord, limitFlights, parseFlightLimit, escapeHtml, formatUptime,
   windCardinal, addLog, cacheSet, routeCacheSet,
   semaphore, upstreamSem, routeSem,
   bucketCoord, bucketKey,

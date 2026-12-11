@@ -27,6 +27,7 @@
 
 // ─── Network ──────────────────────────────────────────
 #define PROXY_BUF_SIZE 20480
+#define PROXY_FLIGHT_LIMIT 25   // closest airborne aircraft requested from proxy (display keeps 20)
 
 // ─── Screen ──────────────────────────────────────────
 #ifdef BOARD_2P8

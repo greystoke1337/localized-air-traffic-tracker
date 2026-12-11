@@ -371,6 +371,28 @@ describe('HTTP endpoints', () => {
       assert.equal(stats.cacheHits, 1);
     });
 
+    it('applies limit on cache hit: closest airborne first', async () => {
+      const data = { ac: [
+        { hex: 'far',    lat: 0.5,  lon: 0,   alt_baro: 30000 },
+        { hex: 'ground', lat: 0.01, lon: 0,   alt_baro: 'ground' },
+        { hex: 'near',   lat: 0.05, lon: 0,   alt_baro: 3000 },
+        { hex: 'nopos',  alt_baro: 10000 },
+        { hex: 'mid',    lat: 0.2,  lon: 0.1, alt_baro: 12000 },
+      ] };
+      cache.set('0,0,15', { data, timestamp: Date.now() });
+      const res = await get('/flights?lat=0&lon=0&radius=15&limit=2');
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body.ac.map(a => a.hex), ['near', 'mid']);
+      assert.equal(data.ac.length, 5);
+    });
+
+    it('ignores invalid limit', async () => {
+      const data = { ac: [{ hex: 'a' }, { hex: 'b' }] };
+      cache.set('0,0,15', { data, timestamp: Date.now() });
+      const res = await get('/flights?lat=0&lon=0&radius=15&limit=abc');
+      assert.deepEqual(res.body, data);
+    });
+
     it('increments request counter', async () => {
       cache.set('0,0,15', { data: { ac: [] }, timestamp: Date.now() });
       await get('/flights?lat=0&lon=0&radius=15');

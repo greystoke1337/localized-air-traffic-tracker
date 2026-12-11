@@ -35,16 +35,20 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 -----END CERTIFICATE-----
 )EOF";
 
-// ─── Static buffer for proxy payload (avoids heap alloc) ─
+// ─── Static buffer for the filtered proxy payload written to SD cache ─
 static char s_proxyBuf[PROXY_BUF_SIZE];
 
-// ─── Parse a char-array payload (proxy or cache) ─────────
-static int parsePayload(const char* payload, int len) {
-  StaticJsonDocument<512> filter;
+static void buildFilter(StaticJsonDocument<512>& filter) {
   JsonObject af = filter["ac"].createNestedObject();
   af["flight"] = af["r"] = af["t"] = af["lat"] = af["lon"] =
   af["alt_baro"] = af["gs"] = af["baro_rate"] = af["track"] =
   af["squawk"] = af["route"] = af["dep"] = af["arr"] = true;
+}
+
+// ─── Parse a char-array payload (SD cache) ───────────────
+static int parsePayload(const char* payload, int len) {
+  StaticJsonDocument<512> filter;
+  buildFilter(filter);
   g_jsonDoc.clear();
   esp_task_wdt_reset();
   Serial.printf("[MEM] Before JSON parse: %d free\n", ESP.getFreeHeap());
@@ -58,8 +62,11 @@ static int parsePayload(const char* payload, int len) {
   return result;
 }
 
-// ─── Fetch: fill buf from proxy, return true on success ──
-static bool fetchFromProxy(char* buf, int maxLen) {
+// ─── Fetch: stream-parse proxy response into g_jsonDoc ───
+// Parses straight off the socket through the field filter, so the raw body
+// (30 KB+ in busy skies) is never held in RAM. ?limit asks the proxy for the
+// closest airborne aircraft only.
+static bool fetchFromProxy() {
   if (!wifiOk()) { Serial.println("[PROXY] WiFi not connected"); return false; }
   unsigned long t0 = millis();
   WiFiClientSecure tcp;
@@ -71,26 +78,35 @@ static bool fetchFromProxy(char* buf, int maxLen) {
     return false;
   }
   esp_task_wdt_reset();
-  char url[160];
-  snprintf(url, sizeof(url), "https://%s/flights?lat=%.4f&lon=%.4f&radius=%d",
-           PROXY_HOST, HOME_LAT, HOME_LON, apiRadiusNm());
+  char url[180];
+  snprintf(url, sizeof(url), "https://%s/flights?lat=%.4f&lon=%.4f&radius=%d&limit=%d",
+           PROXY_HOST, HOME_LAT, HOME_LON, apiRadiusNm(), PROXY_FLIGHT_LIMIT);
   HTTPClient http;
+  http.useHTTP10(true);  // no chunked encoding, so the stream is plain JSON
   http.begin(tcp, url);
   http.setTimeout(12000);
   int code = http.GET();
   esp_task_wdt_reset();
-  int pos = 0;
-  if (code == 200) {
-    String body = http.getString();
-    pos = min((int)body.length(), maxLen - 1);
-    memcpy(buf, body.c_str(), pos);
-    buf[pos] = 0;
+  if (code != 200) {
+    http.end();
+    Serial.printf("[PROXY] HTTP %d (%lu ms)\n", code, millis() - t0);
+    return false;
   }
+  StaticJsonDocument<512> filter;
+  buildFilter(filter);
+  g_jsonDoc.clear();
+  DeserializationError err = deserializeJson(g_jsonDoc, http.getStream(),
+                                             DeserializationOption::Filter(filter));
   http.end();
   esp_task_wdt_reset();
-  if (pos > 0) { Serial.printf("[PROXY] OK %d bytes (%lu ms)\n", pos, millis() - t0); return true; }
-  Serial.printf("[PROXY] HTTP %d (%lu ms)\n", code, millis() - t0);
-  return false;
+  if (err) {
+    Serial.printf("[PROXY] JSON error: %s (%lu ms)\n", err.c_str(), millis() - t0);
+    g_jsonDoc.clear();
+    return false;
+  }
+  Serial.printf("[PROXY] OK %d aircraft, doc %d B (%lu ms)\n",
+                (int)g_jsonDoc["ac"].size(), (int)g_jsonDoc.memoryUsage(), millis() - t0);
+  return true;
 }
 
 // ─── Stream helpers for direct API ─────────────────────
@@ -424,10 +440,12 @@ void fetchFlights() {
   if (wifiOk()) {
     int maxBlock = ESP.getMaxAllocHeap();
     if (maxBlock >= 8000) {
-      if (fetchFromProxy(s_proxyBuf, PROXY_BUF_SIZE)) {
-        writeCache(s_proxyBuf);
+      if (fetchFromProxy()) {
+        size_t n = serializeJson(g_jsonDoc, s_proxyBuf, PROXY_BUF_SIZE);
+        if (n > 0 && n < PROXY_BUF_SIZE - 1) writeCache(s_proxyBuf);
         esp_task_wdt_reset();
-        newCount = parsePayload(s_proxyBuf, strlen(s_proxyBuf));
+        newCount = extractFlights(g_jsonDoc);
+        g_jsonDoc.clear();
         dataSource = 0;
       }
     } else {
