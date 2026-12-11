@@ -28,6 +28,7 @@
 // ─── Network ──────────────────────────────────────────
 #define PROXY_BUF_SIZE 20480
 #define PROXY_FLIGHT_LIMIT 25   // closest airborne aircraft requested from proxy (display keeps 20)
+#define PROXY_READ_TIMEOUT_MS 5000  // max gap between body bytes
 
 // ─── Screen ──────────────────────────────────────────
 #ifdef BOARD_2P8
