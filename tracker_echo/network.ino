@@ -297,7 +297,7 @@ static void parseTrackResponse(StaticJsonDocument<512>& doc) {
       trackCallsign[0] = 0;
       trackProgress = -1.0f;
       trackTerritory[0] = 0;
-      fetchFlights();
+      requestFlights();
     }
     return;
   }
@@ -332,9 +332,10 @@ static void parseTrackResponse(StaticJsonDocument<512>& doc) {
   renderTrackFlight(flights[0]);
 }
 
-// ─── Fetch tracking mode status from proxy ───────────────
-void fetchTrackStatus() {
-  if (!wifiOk()) return;
+// ─── Fetch tracking mode status from proxy (network task) ─
+static bool getTrackBody(char* body, int maxLen) {
+  body[0] = 0;
+  if (!wifiOk()) return false;
   unsigned long t0 = millis();
   WiFiClientSecure tcp;
   tcp.setInsecure();
@@ -350,31 +351,34 @@ void fetchTrackStatus() {
   if (code != 200) {
     Serial.printf("[TRACK] HTTP %d\n", code);
     http.end();
-    return;
+    return false;
   }
-  char body[512] = {0};
   int bpos = 0;
   WiFiClient* stream = http.getStreamPtr();
   unsigned long dl = millis() + 8000;
   while (millis() < dl && (http.connected() || stream->available())
-         && bpos < (int)sizeof(body) - 1) {
+         && bpos < maxLen - 1) {
     int avail = stream->available();
     if (avail > 0) {
-      int n = stream->readBytes((uint8_t*)(body + bpos),
-                                min(avail, (int)sizeof(body) - bpos - 1));
-      bpos += n;
+      bpos += stream->readBytes((uint8_t*)(body + bpos), min(avail, maxLen - bpos - 1));
     } else { delay(5); }
     esp_task_wdt_reset();
   }
+  body[bpos] = 0;
   http.end();
   esp_task_wdt_reset();
+  Serial.printf("[TRACK] Fetched (%lu ms)\n", millis() - t0);
+  return true;
+}
+
+// ─── Apply a /track body (main loop: may render) ──────────
+static void applyTrackBody(const char* body) {
   StaticJsonDocument<512> doc;
   if (deserializeJson(doc, body) != DeserializationError::Ok) {
     Serial.println("[TRACK] JSON parse error");
     return;
   }
   parseTrackResponse(doc);
-  Serial.printf("[TRACK] Done (%lu ms)\n", millis() - t0);
 }
 
 // ─── Send heartbeat to proxy ─────────────────────────────
@@ -444,37 +448,41 @@ int extractFlights(DynamicJsonDocument& doc) {
   return newCount;
 }
 
-// ─── Main fetch orchestrator ───────────────────────────
-void fetchFlights() {
+// ─── Flights, network part: proxy, then direct API (network task) ─
+// Touches only s_proxyBuf, newFlights and g_jsonDoc, which the main loop
+// leaves alone while a flights fetch is in progress.
+static int fetchFlightsNet(int& src) {
   logTs("FETCH", "Start (heap %d, maxblk %d)", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-  isFetching = true;
   memset(newFlights, 0, sizeof(newFlights));
-
   int newCount = -1;
-  bool fromCache = false;
-
-  if (wifiOk()) {
-    int maxBlock = ESP.getMaxAllocHeap();
-    if (maxBlock >= 8000) {
-      int len = fetchFromProxy(s_proxyBuf, PROXY_BUF_SIZE);
-      if (len > 0) {
-        esp_task_wdt_reset();
-        newCount = parsePayload(s_proxyBuf, len);
-        if (newCount >= 0) writeCache(s_proxyBuf);
-        dataSource = 0;
-      }
-    } else {
-      logTs("FETCH", "WARN: heap fragmented (maxblk %d), skipping proxy", maxBlock);
-    }
-    if (newCount < 0) {
-      logTs("FETCH", "Proxy empty/skipped, trying direct API...");
+  src = 0;
+  if (!wifiOk()) {
+    logTs("FETCH", "WiFi not connected, skipping network");
+    return -1;
+  }
+  int maxBlock = ESP.getMaxAllocHeap();
+  if (maxBlock >= 8000) {
+    int len = fetchFromProxy(s_proxyBuf, PROXY_BUF_SIZE);
+    if (len > 0) {
       esp_task_wdt_reset();
-      newCount = fetchAndParseDirectAPI();
-      if (newCount >= 0) dataSource = 1;
+      newCount = parsePayload(s_proxyBuf, len);
     }
   } else {
-    logTs("FETCH", "WiFi not connected, skipping network");
+    logTs("FETCH", "WARN: heap fragmented (maxblk %d), skipping proxy", maxBlock);
   }
+  if (newCount < 0) {
+    logTs("FETCH", "Proxy empty/skipped, trying direct API...");
+    esp_task_wdt_reset();
+    newCount = fetchAndParseDirectAPI();
+    if (newCount >= 0) src = 1;
+  }
+  return newCount;
+}
+
+// ─── Flights, main-loop part: SD cache fallback + render ─
+static void applyFlights(int newCount, int src) {
+  bool fromCache = false;
+  if (newCount >= 0 && src == 0) writeCache(s_proxyBuf);
 
   if (newCount < 0) {
     logTs("FETCH", "Network failed, trying SD cache...");
@@ -482,7 +490,7 @@ void fetchFlights() {
     if (!cached.isEmpty()) {
       newCount = parsePayload(cached.c_str(), cached.length());
       fromCache = true;
-      dataSource = 2;
+      src = 2;
       Serial.println("Using cached data.");
     } else {
       renderMessage("NO DATA", "ALL SOURCES FAILED");
@@ -497,6 +505,7 @@ void fetchFlights() {
     return;
   }
 
+  dataSource = src;
   memcpy(flights, newFlights, sizeof(Flight) * newCount);
   flightCount = newCount;
   flightIndex = 0;
@@ -516,31 +525,38 @@ void fetchFlights() {
   logTs("HEAP", "Free:%d MaxBlock:%d", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 }
 
-// ─── Parse weather JSON body into wxData ─────────────────
-static bool parseWeatherBody(const char* body) {
+// ─── Blocking fetch (setup + serial "fetch" command) ───
+void fetchFlights() {
+  isFetching = true;
+  int src;
+  int n = fetchFlightsNet(src);
+  applyFlights(n, src);
+}
+
+// ─── Parse weather JSON body into wx ────────────────────
+static bool parseWeatherBody(const char* body, WeatherData& wx) {
   StaticJsonDocument<640> doc;
   if (deserializeJson(doc, body) != DeserializationError::Ok) return false;
-  wxData.temp            = doc["temp"]            | 0.0f;
-  wxData.feels_like      = doc["feels_like"]      | 0.0f;
-  wxData.humidity        = doc["humidity"]        | 0;
-  wxData.wind_speed      = doc["wind_speed"]      | 0.0f;
-  wxData.wind_dir        = doc["wind_dir"]        | 0;
-  wxData.uv_index        = doc["uv_index"]        | 0.0f;
-  wxData.utc_offset_secs = doc["utc_offset_secs"] | 0;
-  strlcpy(wxData.condition,     doc["condition"]     | "---", sizeof(wxData.condition));
-  strlcpy(wxData.wind_cardinal, doc["wind_cardinal"] | "?",   sizeof(wxData.wind_cardinal));
-  strlcpy(wxData.tide_dir,      doc["tide_dir"]      | "",    sizeof(wxData.tide_dir));
-  strlcpy(wxData.tide_time,     doc["tide_time"]     | "",    sizeof(wxData.tide_time));
-  wxData.tide_height  = doc["tide_height"] | 0.0f;
-  wxData.tide_is_high = (strcmp(doc["tide_type"] | "LOW", "HIGH") == 0);
-  wxReady = true;
+  wx.temp            = doc["temp"]            | 0.0f;
+  wx.feels_like      = doc["feels_like"]      | 0.0f;
+  wx.humidity        = doc["humidity"]        | 0;
+  wx.wind_speed      = doc["wind_speed"]      | 0.0f;
+  wx.wind_dir        = doc["wind_dir"]        | 0;
+  wx.uv_index        = doc["uv_index"]        | 0.0f;
+  wx.utc_offset_secs = doc["utc_offset_secs"] | 0;
+  strlcpy(wx.condition,     doc["condition"]     | "---", sizeof(wx.condition));
+  strlcpy(wx.wind_cardinal, doc["wind_cardinal"] | "?",   sizeof(wx.wind_cardinal));
+  strlcpy(wx.tide_dir,      doc["tide_dir"]      | "",    sizeof(wx.tide_dir));
+  strlcpy(wx.tide_time,     doc["tide_time"]     | "",    sizeof(wx.tide_time));
+  wx.tide_height  = doc["tide_height"] | 0.0f;
+  wx.tide_is_high = (strcmp(doc["tide_type"] | "LOW", "HIGH") == 0);
   Serial.printf("[WX] %.1f C  %s  UV %.1f  TIDE %s %s\n",
-    wxData.temp, wxData.condition, wxData.uv_index, wxData.tide_dir, wxData.tide_time);
+    wx.temp, wx.condition, wx.uv_index, wx.tide_dir, wx.tide_time);
   return true;
 }
 
-// ─── Fetch weather from proxy (Open-Meteo) ───────────────
-bool fetchWeather() {
+// ─── Fetch weather from proxy (Open-Meteo) into wx ───────
+static bool getWeather(WeatherData& wx) {
   esp_task_wdt_reset();
   if (!wifiOk()) { Serial.println("[WX] WiFi not connected"); return false; }
   char url[160];
@@ -571,9 +587,97 @@ bool fetchWeather() {
     String body = http.getString();
     http.end();
     esp_task_wdt_reset();
-    if (parseWeatherBody(body.c_str())) return true;
+    if (parseWeatherBody(body.c_str(), wx)) return true;
     Serial.printf("[WX] JSON parse error (attempt %d/2)\n", attempt);
   }
   Serial.println("[WX] All attempts failed");
   return false;
+}
+
+// ─── Blocking weather fetch (setup + serial "weather" command) ─
+bool fetchWeather() {
+  WeatherData wx = {};
+  if (!getWeather(wx)) return false;
+  wxData = wx;
+  wxReady = true;
+  return true;
+}
+
+// ─── Background network task ────────────────────────────
+// TLS fetches take 7-8 s on this board. Running them on core 0 keeps the
+// main loop free to poll the touch panel; results are handed back through
+// s_netDone and applied (parsed into globals, rendered) by serviceNet().
+static TaskHandle_t      s_netTask    = nullptr;
+static volatile uint32_t s_netDone    = 0;
+static uint32_t          s_netPending = 0;
+static bool              s_refetch    = false;
+static int               s_flightResult = -1;
+static int               s_flightSrc    = 0;
+static char              s_trackBody[512];
+static bool              s_trackOk      = false;
+static WeatherData       s_wxNew;
+static bool              s_wxOk         = false;
+
+static void netWorker(void*) {
+  esp_task_wdt_add(NULL);
+  for (;;) {
+    uint32_t jobs = 0;
+    xTaskNotifyWait(0, UINT32_MAX, &jobs, pdMS_TO_TICKS(1000));
+    esp_task_wdt_reset();
+    if (!jobs) continue;
+    if (jobs & NET_HEARTBEAT) sendHeartbeat();
+    if (jobs & NET_TRACK)     s_trackOk = getTrackBody(s_trackBody, sizeof(s_trackBody));
+    if (jobs & NET_FLIGHTS)   s_flightResult = fetchFlightsNet(s_flightSrc);
+    if (jobs & NET_WEATHER) {
+      s_wxNew = {};
+      s_wxOk = getWeather(s_wxNew);
+    }
+    __atomic_or_fetch(&s_netDone, jobs, __ATOMIC_RELEASE);
+  }
+}
+
+void startNetTask() {
+  if (s_netTask) return;
+  if (xTaskCreatePinnedToCore(netWorker, "net", 10240, nullptr, 1, &s_netTask, 0) != pdPASS) {
+    Serial.println("[NET] FATAL: could not start network task");
+    ESP.restart();
+  }
+}
+
+bool netPending(uint32_t jobs) { return (s_netPending & jobs) != 0; }
+
+void requestNet(uint32_t jobs) {
+  jobs &= ~s_netPending;
+  if (!jobs || !s_netTask) return;
+  s_netPending |= jobs;
+  xTaskNotify(s_netTask, jobs, eSetBits);
+}
+
+void requestFlights() {
+  if (isFetching) { s_refetch = true; return; }
+  isFetching = true;
+  requestNet(NET_TRACK | NET_FLIGHTS);
+  if (currentScreen == SCREEN_FLIGHT && flightCount > 0) drawStatusBar();
+}
+
+void serviceNet() {
+  uint32_t done = __atomic_exchange_n(&s_netDone, 0, __ATOMIC_ACQUIRE);
+  if (!done) return;
+  s_netPending &= ~done;
+  if (done & NET_TRACK) {
+    if (s_trackOk) applyTrackBody(s_trackBody);
+    trackCountdown = TRACK_REFRESH_SECS;
+  }
+  if (done & NET_FLIGHTS) {
+    if (trackingMode) isFetching = false;
+    else applyFlights(s_flightResult, s_flightSrc);
+    countdown = REFRESH_SECS;
+    lastCycle = millis();
+    if (s_refetch && !trackingMode) { s_refetch = false; requestFlights(); }
+  }
+  if (done & NET_WEATHER) {
+    if (s_wxOk) { wxData = s_wxNew; wxReady = true; }
+    wxCountdown = s_wxOk ? WX_REFRESH_SECS : 60;
+    if (currentScreen == SCREEN_WEATHER) renderWeather();
+  }
 }

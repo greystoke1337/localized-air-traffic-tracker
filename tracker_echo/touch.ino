@@ -47,15 +47,13 @@ void initTouch() {
 }
 
 void handleTouch(uint16_t tx, uint16_t ty) {
-  uint32_t now = millis();
-  if (now - lastTouchMs < TOUCH_DEBOUNCE_MS) return;
-  lastTouchMs = now;
-
   // ── Nav bar buttons ──
-  if (ty >= NAV_Y && ty < NAV_Y + NAV_H) {
+  // Hit areas are larger than the drawn buttons: they extend up into the
+  // header and across the gaps, since the resistive panel is imprecise.
+  if (ty < NAV_Y + NAV_H) {
 
     // WX button
-    if (tx >= WX_BTN_X1 && tx < WX_BTN_X1 + NAV_BTN_W) {
+    if (tx >= WX_BTN_X1 - 2 * NAV_BTN_GAP && tx < GEO_BTN_X1 - NAV_BTN_GAP / 2) {
       tft.fillRect(WX_BTN_X1, NAV_Y + 2, NAV_BTN_W, NAV_BTN_H, C_AMBER);
       tft.setTextColor(C_BG, C_AMBER);
       tft.setTextSize(2);
@@ -74,7 +72,7 @@ void handleTouch(uint16_t tx, uint16_t ty) {
     }
 
     // GEO button (disabled in tracking mode)
-    if (tx >= GEO_BTN_X1 && tx < GEO_BTN_X1 + NAV_BTN_W) {
+    if (tx >= GEO_BTN_X1 - NAV_BTN_GAP / 2 && tx < CFG_BTN_X1 - NAV_BTN_GAP / 2) {
       if (trackingMode) return;
       tft.fillRect(GEO_BTN_X1, NAV_Y + 2, NAV_BTN_W, NAV_BTN_H, C_AMBER);
       tft.setTextColor(C_BG, C_AMBER);
@@ -87,18 +85,12 @@ void handleTouch(uint16_t tx, uint16_t ty) {
       saveGeoIndex();
       Serial.printf("Geofence: %.0f km\n", GEOFENCE_KM);
       drawNavBar();
-      if (!isFetching) {
-        flightCount = 0;
-        flightIndex = 0;
-        fetchFlights();
-        countdown = REFRESH_SECS;
-        lastCycle  = millis();
-      }
+      requestFlights();
       return;
     }
 
     // CFG button (two-tap confirmation — reboot is destructive)
-    if (tx >= CFG_BTN_X1 && tx < CFG_BTN_X1 + NAV_BTN_W) {
+    if (tx >= CFG_BTN_X1 - NAV_BTN_GAP / 2) {
       if (isFetching) return;
       tft.fillRect(CFG_BTN_X1, NAV_Y + 2, NAV_BTN_W, NAV_BTN_H, C_RED);
       tft.setTextColor(C_BG, C_RED);
@@ -107,18 +99,22 @@ void handleTouch(uint16_t tx, uint16_t ty) {
       tft.print("REBOOT?");
       tft.setCursor(CFG_BTN_X1 + 2, NAV_Y + 20);
       tft.print("TAP AGAIN");
+      // Wait for the first press to lift, so a held finger can't confirm.
       uint32_t confirmDeadline = millis() + 3000;
+      uint32_t lastContact = millis();
+      while (millis() < confirmDeadline && millis() - lastContact < TOUCH_RELEASE_MS) {
+        uint16_t cx, cy;
+        if (tft.getTouch(&cx, &cy)) lastContact = millis();
+        delay(10);
+      }
       bool confirmed = false;
       while (millis() < confirmDeadline) {
         uint16_t cx, cy;
         if (tft.getTouch(&cx, &cy)) {
-          if (cx >= CFG_BTN_X1 && cy >= NAV_Y && cy < NAV_Y + NAV_H) {
-            confirmed = true;
-            break;
-          } else {
-            break;
-          }
+          confirmed = cx >= CFG_BTN_X1 - NAV_BTN_GAP / 2 && cy < NAV_Y + NAV_H;
+          break;
         }
+        esp_task_wdt_reset();
         delay(30);
       }
       if (confirmed) {

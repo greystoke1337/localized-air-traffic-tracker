@@ -43,7 +43,6 @@ extern bool sdAvailable;
 #if HAS_TOUCH
 extern uint16_t touchCalData[8];
 extern bool     touchReady;
-extern uint32_t lastTouchMs;
 #endif
 
 // ─── Screen ───────────────────────────────────────────
@@ -129,7 +128,12 @@ void renderTrackFlight(const Flight& f);
 int fetchAndParseDirectAPI();
 int extractFlights(DynamicJsonDocument& doc);
 void fetchFlights();
-void fetchTrackStatus();
+enum : uint32_t { NET_FLIGHTS = 1, NET_TRACK = 2, NET_WEATHER = 4, NET_HEARTBEAT = 8 };
+void startNetTask();
+void requestNet(uint32_t jobs);
+void requestFlights();
+bool netPending(uint32_t jobs);
+void serviceNet();
 bool fetchWeather();
 void sendHeartbeat();
 
