@@ -3492,7 +3492,11 @@
       document.getElementById('location-input').value = 'Sydney';
       document.getElementById('location-display').textContent = locationName;
     }
-    if (locationLat !== 0 || locationLon !== 0) fetchFlights();
+    if (locationLat !== 0 || locationLon !== 0) {
+      updateGeofenceCircle();
+      fetchWeather();
+      fetchFlights();
+    }
     else document.getElementById('info').textContent = 'ENTER A LOCATION TO BEGIN.\nTYPE A CITY OR ADDRESS, THEN PRESS ENTER OR TAP [SET LOC].';
 
   </script>

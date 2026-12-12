@@ -242,6 +242,9 @@ let backfillStats         = { date: '', checked: 0, found: 0 };
 // final daily count does (via saveTodayLog's uniqueVisitors field).
 const VISITOR_SALT = crypto.randomBytes(16).toString('hex');
 const todayVisitors = new Set();
+// Count saved before a restart; the hashes themselves can't be restored
+// because the salt changes per process.
+let visitorBase = 0;
 
 function aestNow() {
   return new Date(new Date().toLocaleString('en-US', { timeZone: TZ }));
@@ -280,6 +283,7 @@ function logFlights(acArray) {
     todayHourly  = new Array(24).fill(0);
     todayNewRoutes = [];
     todayVisitors.clear();
+    visitorBase = 0;
     stats.uniqueClients.clear();
     todayDate    = ds;
     loadTodayLog(ds);
@@ -333,7 +337,7 @@ function buildSummary() {
     peakHour:       peakIdx,
     peakHourCount:  todayHourly[peakIdx] || 0,
     hourly:         [...todayHourly],
-    uniqueVisitors: todayVisitors.size,
+    uniqueVisitors: visitorBase + todayVisitors.size,
   };
 }
 
@@ -352,6 +356,7 @@ function loadTodayLog(ds) {
     todayFlights = raw.flights || {};
     todayHourly  = raw.summary?.hourly || new Array(24).fill(0);
     todayNewRoutes = raw.newRoutes || [];
+    visitorBase  = raw.summary?.uniqueVisitors || 0;
     console.log(`Loaded ${Object.keys(todayFlights).length} flights from ${ds}`);
   } catch { /* no file yet */ }
 }
@@ -1478,7 +1483,7 @@ app.get('/stats', (req, res) => {
     errors:        stats.errors,
     errorsLastHour: errorBuckets.reduce((a, b) => a + b, 0),
     uniqueClients: stats.uniqueClients.size,
-    uniqueVisitorsToday: todayVisitors.size,
+    uniqueVisitorsToday: visitorBase + todayVisitors.size,
     cacheEntries:  cache.size,
     routeCacheEntries: routeCache.size,
     airportCacheEntries: airportCache.size,
@@ -2653,6 +2658,7 @@ const periodicTimer = setInterval(() => {
     todayHourly  = new Array(24).fill(0);
     todayNewRoutes = [];
     todayVisitors.clear();
+    visitorBase = 0;
     todayDate    = ds;
     loadTodayLog(ds);
     console.log(`Day rolled over to ${ds}`);
