@@ -78,7 +78,7 @@
 
 // ─── Touch ────────────────────────────────────────────
 #if HAS_TOUCH
-  #define TOUCH_DEBOUNCE_MS  350
+  #define TOUCH_RELEASE_MS   80   // no-contact time before a new tap counts
   #define NAV_Y       HDR_H
   #define NAV_BTN_W   70
   #define NAV_BTN_H   (NAV_H - 4)

@@ -83,7 +83,6 @@ int         geoIndex      = 1;
 #if HAS_TOUCH
 uint16_t touchCalData[8] = {0};
 bool     touchReady      = false;
-uint32_t lastTouchMs     = 0;
 #endif
 
 // ─── Screen mode ──────────────────────────────────────
@@ -405,6 +404,7 @@ void setup() {
   drawWiFiConnectScreen(yBase);
   runWiFiConnectLoop(yBase);
   initWatchdog();
+  startNetTask();
   if (WiFi.status() == WL_CONNECTED) {
     initOTA();
   } else {
@@ -427,7 +427,7 @@ static void handlePeriodicTasks(unsigned long now) {
   }
   if (now - lastHeartbeatMs >= HEARTBEAT_INTERVAL_MS) {
     lastHeartbeatMs = now;
-    sendHeartbeat();
+    requestNet(NET_HEARTBEAT);
   }
   if (now - lastTick < 1000) return;
   lastTick = now;
@@ -446,23 +446,16 @@ static void handlePeriodicTasks(unsigned long now) {
     int curMin = t->tm_hour * 60 + t->tm_min;
     if (curMin != lastMinute) { lastMinute = curMin; renderWeather(); }
   }
+  // Network work runs on the net task; serviceNet() applies the results
+  // and resets these countdowns.
   if (trackingMode) {
-    trackCountdown--;
-    if (trackCountdown <= 0) { fetchTrackStatus(); trackCountdown = TRACK_REFRESH_SECS; }
+    if (trackCountdown > 0) trackCountdown--;
+    if (trackCountdown <= 0) requestNet(NET_TRACK);
   } else {
-    countdown--;
-    if (countdown <= 0) {
-      fetchTrackStatus();
-      if (!trackingMode) fetchFlights();
-      countdown = REFRESH_SECS;
-      lastCycle = millis();
-    }
+    if (countdown > 0) countdown--;
+    if (countdown <= 0 && !isFetching) requestFlights();
   }
-  if (wxCountdown <= 0) {
-    bool wxOk = fetchWeather();
-    wxCountdown = wxOk ? WX_REFRESH_SECS : 60;
-    if (currentScreen == SCREEN_WEATHER) renderWeather();
-  }
+  if (wxCountdown <= 0) requestNet(NET_WEATHER);
 }
 
 static void handleFlightCycling(unsigned long now) {
@@ -504,10 +497,20 @@ void loop() {
   if (Serial.available()) checkSerialCmd();
 #if HAS_TOUCH
   if (touchReady) {
+    // Act once per press: a held finger must lift before the next tap counts,
+    // so a long press can't toggle WX twice or skip a geofence step.
+    static bool     touchHeld     = false;
+    static uint32_t lastContactMs = 0;
     uint16_t tx, ty;
-    if (tft.getTouch(&tx, &ty)) handleTouch(tx, ty);
+    if (tft.getTouch(&tx, &ty)) {
+      if (!touchHeld) { touchHeld = true; handleTouch(tx, ty); }
+      lastContactMs = millis();
+    } else if (touchHeld && millis() - lastContactMs > TOUCH_RELEASE_MS) {
+      touchHeld = false;
+    }
   }
 #endif
+  serviceNet();
   handlePeriodicTasks(now);
   handleFlightCycling(now);
 }
