@@ -35,7 +35,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 -----END CERTIFICATE-----
 )EOF";
 
-// ─── Static buffer for the filtered proxy payload written to SD cache ─
+// ─── Static buffer for proxy payload (avoids heap alloc) ─
 static char s_proxyBuf[PROXY_BUF_SIZE];
 
 static void buildFilter(StaticJsonDocument<512>& filter) {
@@ -45,7 +45,7 @@ static void buildFilter(StaticJsonDocument<512>& filter) {
   af["squawk"] = af["route"] = af["dep"] = af["arr"] = true;
 }
 
-// ─── Parse a char-array payload (SD cache) ───────────────
+// ─── Parse a char-array payload (proxy or cache) ─────────
 static int parsePayload(const char* payload, int len) {
   StaticJsonDocument<512> filter;
   buildFilter(filter);
@@ -62,12 +62,12 @@ static int parsePayload(const char* payload, int len) {
   return result;
 }
 
-// ─── Fetch: stream-parse proxy response into g_jsonDoc ───
-// Parses straight off the socket through the field filter, so the raw body
-// (30 KB+ in busy skies) is never held in RAM. ?limit asks the proxy for the
-// closest airborne aircraft only.
-static bool fetchFromProxy() {
-  if (!wifiOk()) { Serial.println("[PROXY] WiFi not connected"); return false; }
+// ─── Fetch: read proxy body into buf, return length or -1 ─
+// ?limit keeps the body small (~10 KB for 25 aircraft). The body is read in
+// a polling loop with its own deadline: parsing straight off the TLS stream
+// hit IncompleteInput on every fetch on the device.
+static int fetchFromProxy(char* buf, int maxLen) {
+  if (!wifiOk()) { Serial.println("[PROXY] WiFi not connected"); return -1; }
   unsigned long t0 = millis();
   WiFiClientSecure tcp;
   tcp.setInsecure();
@@ -75,14 +75,14 @@ static bool fetchFromProxy() {
   esp_task_wdt_reset();
   if (!tcp.connect(PROXY_HOST, PROXY_PORT, 5000)) {
     Serial.printf("[PROXY] Connect failed (%lu ms)\n", millis() - t0);
-    return false;
+    return -1;
   }
   esp_task_wdt_reset();
   char url[180];
   snprintf(url, sizeof(url), "https://%s/flights?lat=%.4f&lon=%.4f&radius=%d&limit=%d",
            PROXY_HOST, HOME_LAT, HOME_LON, apiRadiusNm(), PROXY_FLIGHT_LIMIT);
   HTTPClient http;
-  http.useHTTP10(true);  // no chunked encoding, so the stream is plain JSON
+  http.useHTTP10(true);  // no chunked encoding, so the body is plain JSON
   http.begin(tcp, url);
   http.setTimeout(12000);
   int code = http.GET();
@@ -90,23 +90,39 @@ static bool fetchFromProxy() {
   if (code != 200) {
     http.end();
     Serial.printf("[PROXY] HTTP %d (%lu ms)\n", code, millis() - t0);
-    return false;
+    return -1;
   }
-  StaticJsonDocument<512> filter;
-  buildFilter(filter);
-  g_jsonDoc.clear();
-  DeserializationError err = deserializeJson(g_jsonDoc, http.getStream(),
-                                             DeserializationOption::Filter(filter));
+  int size = http.getSize();
+  if (size >= maxLen) {
+    http.end();
+    Serial.printf("[PROXY] Body too large: %d B (buf %d)\n", size, maxLen);
+    return -1;
+  }
+  WiFiClient* stream = http.getStreamPtr();
+  int pos = 0;
+  unsigned long deadline = millis() + PROXY_READ_TIMEOUT_MS;
+  while (pos < maxLen - 1 && millis() < deadline) {
+    if (size > 0 && pos >= size) break;
+    int avail = stream->available();
+    if (avail > 0) {
+      pos += stream->read((uint8_t*)buf + pos, min(avail, maxLen - 1 - pos));
+      deadline = millis() + PROXY_READ_TIMEOUT_MS;
+    } else if (!stream->connected()) {
+      break;
+    } else {
+      delay(5);
+    }
+    esp_task_wdt_reset();
+  }
+  buf[pos] = 0;
   http.end();
   esp_task_wdt_reset();
-  if (err) {
-    Serial.printf("[PROXY] JSON error: %s (%lu ms)\n", err.c_str(), millis() - t0);
-    g_jsonDoc.clear();
-    return false;
+  if (pos == 0 || (size > 0 && pos < size)) {
+    Serial.printf("[PROXY] Short read %d/%d B (%lu ms)\n", pos, size, millis() - t0);
+    return -1;
   }
-  Serial.printf("[PROXY] OK %d aircraft, doc %d B (%lu ms)\n",
-                (int)g_jsonDoc["ac"].size(), (int)g_jsonDoc.memoryUsage(), millis() - t0);
-  return true;
+  Serial.printf("[PROXY] OK %d B (%lu ms)\n", pos, millis() - t0);
+  return pos;
 }
 
 // ─── Stream helpers for direct API ─────────────────────
@@ -440,12 +456,11 @@ void fetchFlights() {
   if (wifiOk()) {
     int maxBlock = ESP.getMaxAllocHeap();
     if (maxBlock >= 8000) {
-      if (fetchFromProxy()) {
-        size_t n = serializeJson(g_jsonDoc, s_proxyBuf, PROXY_BUF_SIZE);
-        if (n > 0 && n < PROXY_BUF_SIZE - 1) writeCache(s_proxyBuf);
+      int len = fetchFromProxy(s_proxyBuf, PROXY_BUF_SIZE);
+      if (len > 0) {
         esp_task_wdt_reset();
-        newCount = extractFlights(g_jsonDoc);
-        g_jsonDoc.clear();
+        newCount = parsePayload(s_proxyBuf, len);
+        if (newCount >= 0) writeCache(s_proxyBuf);
         dataSource = 0;
       }
     } else {
