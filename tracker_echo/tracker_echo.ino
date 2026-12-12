@@ -315,7 +315,7 @@ static bool handleWiFiFailure() {
   tft.setTextColor(C_AMBER, C_DIMMER);
   tft.setCursor(272, btnY + 12); tft.print("RETRY");
   tft.setCursor(272, btnY + 26); tft.print("Reboot and try again");
-  for (uint32_t i = 0; ; i++) {
+  for (;;) {
     if (touchReady) {
       uint16_t tx, ty;
       if (tft.getTouch(&tx, &ty) && ty >= (uint16_t)btnY && ty <= (uint16_t)(btnY + 44)) {
@@ -325,7 +325,7 @@ static bool handleWiFiFailure() {
         } else if (tx >= 260) { ESP.restart(); }
       }
     }
-    if (i % 2000 == 0) esp_task_wdt_reset();
+    esp_task_wdt_reset();
     delay(50);
   }
 #else
@@ -374,7 +374,7 @@ static void geocodeIfNeeded() {
   tft.setTextColor(C_AMBER, C_DIMMER);
   tft.setCursor(272, btnY2 + 12); tft.print("CONTINUE");
   tft.setCursor(272, btnY2 + 26); tft.print("Use default location");
-  for (uint32_t i = 0; ; i++) {
+  for (;;) {
     if (touchReady) {
       uint16_t tx, ty;
       if (tft.getTouch(&tx, &ty) && ty >= (uint16_t)btnY2 && ty <= (uint16_t)(btnY2 + 44)) {
@@ -384,7 +384,7 @@ static void geocodeIfNeeded() {
         } else if (tx >= 260) { break; }
       }
     }
-    if (i % 2000 == 0) esp_task_wdt_reset();
+    esp_task_wdt_reset();
     delay(50);
   }
 #else
