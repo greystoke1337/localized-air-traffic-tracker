@@ -65,6 +65,7 @@
 #define C_GOLD    0xFE68   // approach   (aligned with web app #ffaa00)
 #define C_TIDE_HI 0x43DF   // blue  — rising toward high tide
 #define C_TIDE_LO 0x07FF   // cyan  — falling toward low tide
+#define C_LABEL   0xC460   // mid amber — weather labels, readable at distance
 
 // ─── Airline brand colours (RGB565) ─────────────────
 #define AL_RED     0xF904   // #FF2222  Qantas, JAL, British

@@ -362,6 +362,10 @@ const C_CYAN   = '#00FFFF';
 const C_YELLOW = '#FFFF00';
 const C_ORANGE = '#FF8D00';
 const C_GOLD   = '#FFCE42';
+const C_LABEL  = '#C58C00';
+const C_DIM_WX = C_DIM;
+const C_TIDE_HI = '#4078FF';
+const C_TIDE_LO = '#00FFFF';
 
 // ─── TFT_eSPI canvas shim ─────────────────────────────
 const tft = {
@@ -373,6 +377,10 @@ const tft = {
   },
   drawFastHLine(x, y, w, c) { this.fillRect(x, y, w, 1, c); },
   drawFastVLine(x, y, h, c) { this.fillRect(x, y, 1, h, c); },
+  drawCircle(x, y, r, c) {
+    ctx.strokeStyle = c; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(x + 0.5, y + 0.5, r, 0, 2 * Math.PI); ctx.stroke();
+  },
   setCursor(x, y) { this._cx = x; this._cy = y; },
   setTextSize(s)  { this._sz = s; },
   setTextColor(fg, bg) { this._fg = fg; this._bg = bg !== undefined ? bg : null; },
@@ -835,95 +843,83 @@ function renderFlight(f, flightIndex, flightCount) {
   // ctx.strokeRect(0, dashY, W, 75);
 }
 
+// Mirrors the BOARD_4P0 renderWeather in tracker_echo/display.ino
+const WX_PAD = 14;
+const WX_CLK_Y = CONTENT_Y + 8,  WX_SEP1_Y = CONTENT_Y + 66;
+const WX_TEMP_Y = CONTENT_Y + 74, WX_SEP2_Y = CONTENT_Y + 130;
+const WX_COND_Y = CONTENT_Y + 138, WX_SEP3_Y = CONTENT_Y + 170;
+const WX_TILE_Y = CONTENT_Y + 178, WX_TILE_W = W / 4, WX_FEELS_X = W / 2 + 20;
+
+function wxPrintAt(x, y, ts, col, s) {
+  tft.setTextSize(ts); tft.setTextColor(col, C_BG); tft.setCursor(x, y); tft.print(s);
+}
+
+function wxPrintTemp(x, y, ts, col, v) {
+  const s = v.toFixed(1);
+  wxPrintAt(x, y, ts, col, s);
+  const ux = x + s.length * 6 * ts + ts;
+  const r = ts <= 3 ? 3 : ts - 1;
+  tft.drawCircle(ux + r, y + r, r, col);
+  tft.drawCircle(ux + r, y + r, r - 1, col);
+  wxPrintAt(ux + 2 * r + 3, y, Math.floor((ts + 1) / 2), col, 'C');
+}
+
+function wxTile(i, label, value, col) {
+  const x = i * WX_TILE_W;
+  if (i > 0) tft.drawFastVLine(x, WX_TILE_Y, 52, C_DIM);
+  wxPrintAt(x + Math.floor((WX_TILE_W - label.length * 12) / 2), WX_TILE_Y, 2, C_LABEL, label);
+  const vts = value.length * 18 <= WX_TILE_W - 6 ? 3 : 2;
+  wxPrintAt(x + Math.floor((WX_TILE_W - value.length * 6 * vts) / 2), WX_TILE_Y + 24 + (3 - vts) * 4, vts, col, value);
+}
+
 function renderWeather(wx) {
   tft.fillRect(0, 0, W, H, C_BG);
   drawHeader();
   drawNavBar(0, 0);
   tft.fillRect(0, CONTENT_Y, W, H - HDR_H - NAV_H - FOOT_H, C_BG);
 
-  // Clock
-  let cy = CONTENT_Y + 12;
   const now = new Date();
   const timeBuf = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
-  tft.setTextSize(6);
-  tft.setTextColor(C_AMBER, C_BG);
-  tft.setCursor(Math.floor((W - 180) / 2), cy);
-  tft.print(timeBuf);
-
-  cy += 52;
-  const days = ['SUN','MON','TUE','WED','THU','FRI','SAT'];
+  wxPrintAt(WX_PAD, WX_CLK_Y, 7, C_AMBER, timeBuf);
+  const days = ['SUNDAY','MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY','SATURDAY'];
   const mons = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
-  const dateBuf = days[now.getDay()] + ' ' + now.getDate() + ' ' + mons[now.getMonth()];
-  const dateW = dateBuf.length * 12;
-  tft.setTextSize(2);
-  tft.setTextColor(C_DIM, C_BG);
-  tft.setCursor(Math.floor((W - dateW) / 2), cy);
-  tft.print(dateBuf);
-  cy += 22;
-
-  tft.drawFastHLine(10, cy, W - 20, C_DIMMER);
-  cy += 8;
+  const day = days[now.getDay()];
+  const dts = day.length > 7 ? 2 : 3;
+  wxPrintAt(W - WX_PAD - day.length * 6 * dts, WX_CLK_Y + 2 + (3 - dts) * 8, dts, C_LABEL, day);
+  const dateBuf = now.getDate() + ' ' + mons[now.getMonth()];
+  wxPrintAt(W - WX_PAD - dateBuf.length * 18, WX_CLK_Y + 30, 3, C_AMBER, dateBuf);
+  tft.drawFastHLine(WX_PAD, WX_SEP1_Y, W - 2 * WX_PAD, C_DIM);
 
   if (!wx.ready) {
-    tft.setTextSize(1);
-    tft.setTextColor(C_DIMMER, C_BG);
-    tft.setCursor(15, cy);
-    tft.print('WEATHER LOADING...');
+    wxPrintAt(WX_PAD, WX_TEMP_Y + 16, 3, C_LABEL, 'WEATHER LOADING...');
     drawStatusBar(0, 0);
     return;
   }
 
-  // Row 1: Temperature | Feels Like
-  tft.setTextSize(1);
-  tft.setTextColor(C_DIM, C_BG);
-  tft.setCursor(15, cy);       tft.print('TEMPERATURE');
-  tft.setCursor(W/2 + 15, cy); tft.print('FEELS LIKE');
-  cy += 10;
-  tft.setTextSize(2);
-  tft.setTextColor(C_AMBER, C_BG);
-  tft.setCursor(15, cy);       tft.print(wx.temp.toFixed(1) + ' C');
-  tft.setCursor(W/2 + 15, cy); tft.print(wx.feels_like.toFixed(1) + ' C');
-  cy += 20;
+  wxPrintTemp(WX_PAD, WX_TEMP_Y, 6, C_AMBER, wx.temp);
+  wxPrintAt(WX_FEELS_X, WX_TEMP_Y + 2, 2, C_LABEL, 'FEELS LIKE');
+  wxPrintTemp(WX_FEELS_X, WX_TEMP_Y + 24, 3, C_AMBER, wx.feels_like);
+  tft.drawFastHLine(WX_PAD, WX_SEP2_Y, W - 2 * WX_PAD, C_DIM);
 
-  tft.drawFastHLine(10, cy, W - 20, C_DIMMER); cy += 6;
+  const cond = wx.condition.toUpperCase();
+  const cts = cond.length * 18 <= W - 2 * WX_PAD ? 3 : 2;
+  wxPrintAt(Math.floor((W - cond.length * 6 * cts) / 2), WX_COND_Y + (3 - cts) * 4, cts, C_YELLOW, cond);
+  tft.drawFastHLine(WX_PAD, WX_SEP3_Y, W - 2 * WX_PAD, C_DIM);
 
-  // Row 2: Condition
-  tft.setTextSize(1);
-  tft.setTextColor(C_DIM, C_BG);
-  tft.setCursor(15, cy); tft.print('CONDITIONS');
-  cy += 10;
-  tft.setTextSize(2);
-  tft.setTextColor(C_YELLOW, C_BG);
-  tft.setCursor(15, cy); tft.print(wx.condition);
-  cy += 20;
-
-  tft.drawFastHLine(10, cy, W - 20, C_DIMMER); cy += 6;
-
-  // Row 3: Humidity | Wind
-  tft.setTextSize(1);
-  tft.setTextColor(C_DIM, C_BG);
-  tft.setCursor(15, cy);       tft.print('HUMIDITY');
-  tft.setCursor(W/2 + 15, cy); tft.print('WIND');
-  cy += 10;
-  tft.setTextSize(2);
-  tft.setTextColor(C_AMBER, C_BG);
-  tft.setCursor(15, cy);       tft.print(wx.humidity + '%');
-  tft.setCursor(W/2 + 15, cy); tft.print(wx.wind_speed + ' KM/H ' + wx.wind_cardinal);
-  cy += 20;
-
-  tft.drawFastHLine(10, cy, W - 20, C_DIMMER); cy += 6;
-
-  // Row 4: UV Index
-  tft.setTextSize(1);
-  tft.setTextColor(C_DIM, C_BG);
-  tft.setCursor(15, cy); tft.print('UV INDEX');
-  cy += 10;
+  wxTile(0, 'HUMID', wx.humidity + '%', C_AMBER);
+  wxTile(1, 'WIND KMH', Math.round(wx.wind_speed) + ' ' + wx.wind_cardinal, C_AMBER);
   const uvCol = wx.uv_index < 3.0 ? C_GREEN :
                 wx.uv_index < 6.0 ? C_YELLOW :
                 wx.uv_index < 8.0 ? C_AMBER  : C_RED;
-  tft.setTextSize(2);
-  tft.setTextColor(uvCol, C_BG);
-  tft.setCursor(15, cy); tft.print(wx.uv_index.toFixed(1));
+  wxTile(2, 'UV', wx.uv_index.toFixed(1), uvCol);
+  if (!wx.tide_mins) {
+    wxTile(3, 'TIDE', '---', C_DIM);
+  } else {
+    const label = (wx.tide_is_high ? '\u2191HI ' : '\u2193LO ') + wx.tide_height.toFixed(1) + 'M';
+    const m = wx.tide_mins;
+    const val = m >= 60 ? Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0') : m + 'm';
+    wxTile(3, label, val, wx.tide_is_high ? C_TIDE_HI : C_TIDE_LO);
+  }
 
   drawStatusBar(0, 0);
 }
@@ -1001,7 +997,8 @@ function readWeatherControls() {
     humidity: parseInt(document.getElementById('ctl-humidity').value),
     wind_speed: parseInt(document.getElementById('ctl-wind-speed').value),
     wind_cardinal: document.getElementById('ctl-wind-dir').value,
-    uv_index: parseFloat(document.getElementById('ctl-uv').value)
+    uv_index: parseFloat(document.getElementById('ctl-uv').value),
+    tide_mins: 125, tide_is_high: true, tide_height: 1.6
   };
 }
 
