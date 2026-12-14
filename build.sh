@@ -71,7 +71,7 @@ detect_platform() {
       PLATFORM="windows"
       ARDUINO_CLI="${ARDUINO_CLI:-/c/Program Files/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe}"
       CONFIG_FILE="${ARDUINO_CLI_CONFIG:-C:/Users/$(whoami)/.arduinoIDE/arduino-cli.yaml}"
-      ESPOTA="${ESPOTA:-/c/Users/$(whoami)/AppData/Local/Arduino15/packages/esp32/hardware/esp32/3.3.7/tools/espota.exe}"
+      ESPOTA="${ESPOTA:-$(ls -d /c/Users/$(whoami)/AppData/Local/Arduino15/packages/esp32/hardware/esp32/*/tools/espota.exe 2>/dev/null | sort -V | tail -1)}"
       # Add MSYS2 gcc/g++ to PATH if available
       if [ -d "/c/msys64/ucrt64/bin" ]; then
         export PATH="/c/msys64/ucrt64/bin:$PATH"
@@ -164,10 +164,12 @@ run_upload() {
 
 # ── OTA Upload ────────────────────────────────────────────────────────────────
 run_ota() {
+  local ota_pass="${OTA_PASSWORD:-$(sed -n 's/^[[:space:]]*#define[[:space:]]\+OTA_PASSWORD[[:space:]]\+"\(.*\)".*/\1/p' tracker_echo/secrets.h 2>/dev/null | head -1)}"
+  [ -n "$ota_pass" ] || die "No OTA password. Add #define OTA_PASSWORD \"...\" to tracker_echo/secrets.h (or export OTA_PASSWORD)."
   run_compile
   info "OTA UPLOAD → $OTA_HOST:$OTA_PORT"
   if [ -n "$ESPOTA" ] && [ -f "$ESPOTA" ]; then
-    "$ESPOTA" -i "$OTA_HOST" -p "$OTA_PORT" -f "$BIN_FILE" -r
+    "$ESPOTA" -i "$OTA_HOST" -p "$OTA_PORT" -a "$ota_pass" -f "$BIN_FILE" -r
   else
     die "espota not found. Set ESPOTA environment variable."
   fi

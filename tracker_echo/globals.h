@@ -63,6 +63,7 @@ extern int           flightCount;
 extern int           flightIndex;
 extern int           countdown;
 extern bool          isFetching;
+extern volatile bool otaActive;
 extern bool          usingCache;
 extern int           dataSource;
 extern unsigned long lastTick;

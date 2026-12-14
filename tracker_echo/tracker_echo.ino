@@ -57,6 +57,8 @@ DNSServer  dnsServer;
 char WIFI_SSID[64] = WIFI_SSID_DEFAULT;
 char WIFI_PASS[64] = WIFI_PASS_DEFAULT;
 
+volatile bool otaActive = false;
+
 // ─── Proxy ────────────────────────────────────────────
 const char* PROXY_HOST = "api.overheadtracker.com";
 const int   PROXY_PORT = 443;
@@ -241,20 +243,34 @@ static void runWiFiConnectLoop(int yBase) {
 static void initOTA() {
   configTime(0, 0, "pool.ntp.org");
   Serial.println("NTP sync started");
+#ifndef OTA_PASSWORD
+  Serial.println("OTA disabled: define OTA_PASSWORD in secrets.h");
+#else
   ArduinoOTA.setHostname("overhead-tracker");
+  ArduinoOTA.setPassword(OTA_PASSWORD);
   ArduinoOTA.onStart([]() {
+    otaActive = true;  // pauses the net task so the upload gets the heap and the radio
+    Serial.println("[OTA] Update started");
     drawOtaProgress(0);
   });
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    drawOtaProgress(progress * 100 / total);
+    // handle() blocks loop() for the whole upload, so feed the watchdog here
+    esp_task_wdt_reset();
+    static int lastPct = -1;
+    int pct = progress * 100 / total;
+    if (pct != lastPct) { lastPct = pct; drawOtaProgress(pct); }
   });
   ArduinoOTA.onEnd([]() {
+    Serial.println("[OTA] Update complete, restarting");
     tft.setTextColor(C_GREEN, C_BG);
     tft.setTextSize(2);
     tft.setCursor(BP_OTA_DONE_X, BP_OTA_DONE_Y);
     tft.print("Restarting...");
   });
   ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("[OTA] Error %u\n", error);
+    // Auth and begin errors happen before onStart: the screen is untouched, keep running
+    if (!otaActive) return;
     tft.setTextColor(C_RED, C_BG);
     tft.setTextSize(2);
     tft.setCursor(BP_OTA_ERR_X, BP_OTA_DONE_Y);
@@ -263,7 +279,8 @@ static void initOTA() {
     ESP.restart();
   });
   ArduinoOTA.begin();
-  Serial.println("OTA ready — overhead-tracker.local");
+  Serial.println("OTA ready — overhead-tracker.local (password protected)");
+#endif
 }
 
 static void initWatchdog() {
@@ -495,6 +512,7 @@ void loop() {
   esp_task_wdt_reset();
   unsigned long now = millis();
   ArduinoOTA.handle();
+  if (otaActive) return;
   if (Serial.available()) checkSerialCmd();
 #if HAS_TOUCH
   if (touchReady) {
