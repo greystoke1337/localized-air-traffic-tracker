@@ -125,25 +125,39 @@ static int fetchFromProxy(char* buf, int maxLen) {
   return pos;
 }
 
-// ─── Stream helpers for direct API ─────────────────────
+// ─── Stream helpers (direct API + local feed) ─────────
+// Wait for the next byte instead of treating an empty buffer as the end:
+// bodies arrive in TCP segments, and a token split across two used to be cut.
+static int peekByte(WiFiClient* s, unsigned long deadline) {
+  while (!s->available()) {
+    if (!s->connected() || millis() >= deadline) return -1;
+    delay(1);
+  }
+  return s->peek();
+}
+
+static int nextByte(WiFiClient* s, unsigned long deadline) {
+  return peekByte(s, deadline) == -1 ? -1 : s->read();
+}
+
 static bool readQuotedString(WiFiClient* s, char* buf, int maxLen, unsigned long deadline) {
   int i = 0;
   int c;
-  while (millis() < deadline && (c = s->read()) != -1) {
+  while ((c = nextByte(s, deadline)) != -1) {
     if (c == '"') { buf[i] = 0; return true; }
-    if (c == '\\') { if (millis() >= deadline) break; s->read(); }
+    if (c == '\\') { if (nextByte(s, deadline) == -1) break; continue; }
     if (i < maxLen - 1) buf[i++] = (char)c;
   }
   buf[i] = 0;
   return false;
 }
 
-static int readNumber(WiFiClient* s, char* buf, int maxLen) {
+static int readNumber(WiFiClient* s, char* buf, int maxLen, unsigned long deadline) {
   int i = 0;
-  int c = s->peek();
-  while (c == ' ' || c == '\n' || c == '\r') { s->read(); c = s->peek(); }
+  int c;
+  while ((c = peekByte(s, deadline)) == ' ' || c == '\n' || c == '\r') s->read();
   while (i < maxLen - 1) {
-    c = s->peek();
+    c = peekByte(s, deadline);
     if (c == -1 || c == ',' || c == '}' || c == ']' || c == ' ') break;
     buf[i++] = (char)s->read();
   }
@@ -163,19 +177,27 @@ static void applyKV(AircraftState& ac, const char* key, const char* val) {
   else if (strcmp(key,"dest_iata")==0 && !ac.arr[0]) strlcpy(ac.arr,  val, sizeof(ac.arr));
   else if (strcmp(key,"lat")==0)       ac.lat   = atof(val);
   else if (strcmp(key,"lon")==0)       ac.lon   = atof(val);
-  else if (strcmp(key,"alt_baro")==0)  ac.alt   = atoi(val);
+  else if (strcmp(key,"alt_baro")==0)  ac.alt   = atoi(val);  // "ground" -> 0
   else if (strcmp(key,"gs")==0)        ac.speed = (int)atof(val);
-  else if (strcmp(key,"baro_rate")==0) ac.vs    = atoi(val);
+  else if (strcmp(key,"baro_rate")==0) { ac.vs = atoi(val); ac.hasBaroRate = true; }
+  else if (strcmp(key,"geom_rate")==0 && !ac.hasBaroRate) ac.vs = atoi(val);
   else if (strcmp(key,"track")==0)     ac.track = (int)atof(val);
+  else if (strcmp(key,"seen_pos")==0)  ac.seenPos = atof(val);
 }
 
-// ─── Validate accumulator and push to newFlights[] ───────
+// ─── Validate accumulator and keep the 20 closest in newFlights[] ─
 static void commitAircraft(AircraftState& ac, int& newCount) {
-  if (newCount >= 20) return;
   if (ac.alt < ALT_FLOOR_FT || ac.lat == 0.0f) return;
+  if (ac.seenPos > MAX_SEEN_POS_SECS) return;
   float dist = haversineKm(HOME_LAT, HOME_LON, ac.lat, ac.lon);
   if (dist > GEOFENCE_KM) return;
-  Flight& f = newFlights[newCount];
+  int slot = newCount;
+  if (newCount >= 20) {
+    slot = 0;
+    for (int i = 1; i < 20; i++) if (newFlights[i].dist > newFlights[slot].dist) slot = i;
+    if (dist >= newFlights[slot].dist) return;
+  }
+  Flight& f = newFlights[slot];
   memset(&f, 0, sizeof(Flight));
   strlcpy(f.callsign, ac.callsign, sizeof(f.callsign));
   for (int i = strlen(f.callsign)-1; i >= 0 && f.callsign[i] == ' '; i--) f.callsign[i] = 0;
@@ -194,7 +216,54 @@ static void commitAircraft(AircraftState& ac, int& newCount) {
   toUpperStr(f.callsign);
   toUpperStr(f.reg);
   toUpperStr(f.type);
-  newCount++;
+  if (slot == newCount) newCount++;
+}
+
+// ─── Zero-allocation scanner for {"ac"|"aircraft":[{...},...]} bodies ─
+// Aircraft objects sit at depth 2. Returns aircraft kept, or -1 if the body
+// never closed (timeout / dropped connection).
+static int scanAircraftStream(WiFiClient* s, unsigned long timeoutMs, const char* tag) {
+  int newCount = 0;
+  int depth = 0;
+  bool started = false, complete = false;
+  AircraftState ac = {};
+  char key[16] = "", val[32] = "";
+  unsigned long deadline = millis() + timeoutMs;
+  unsigned long lastWdt  = millis();
+  while (true) {
+    if (millis() - lastWdt > 2000) { esp_task_wdt_reset(); lastWdt = millis(); }
+    int c = nextByte(s, deadline);
+    if (c == -1) break;
+    if (c == '"' && depth == 2) {
+      readQuotedString(s, key, sizeof(key), deadline);
+      int p;
+      while ((p = peekByte(s, deadline)) != -1 && p != ':' && p != '"') s->read();
+      if (p == ':') s->read();
+      while ((p = peekByte(s, deadline)) == ' ' || p == '\t') s->read();
+      if (p == '"') {
+        s->read(); readQuotedString(s, val, sizeof(val), deadline); applyKV(ac, key, val);
+      } else if (p == '-' || (p >= '0' && p <= '9')) {
+        readNumber(s, val, sizeof(val), deadline); applyKV(ac, key, val);
+      }
+      key[0] = 0;
+      continue;
+    }
+    if (c == '{') {
+      depth++;
+      started = true;
+      if (depth == 2) { ac = {}; }
+    } else if (c == '}') {
+      if (depth == 2) commitAircraft(ac, newCount);
+      if (depth > 0) depth--;
+      if (started && depth == 0) { complete = true; break; }
+    }
+  }
+  if (!complete) {
+    Serial.printf("[%s] Body incomplete (%s)\n", tag, millis() >= deadline ? "timeout" : "closed");
+    return -1;
+  }
+  sortFlightsByDist(newFlights, newCount);
+  return newCount;
 }
 
 // ─── Try each direct API endpoint; return true on 200 ────
@@ -208,6 +277,7 @@ static bool connectDirectAPI(HTTPClient& http, WiFiClientSecure& tlsClient) {
            "https://api.airplanes.live/v2/point/%.4f/%.4f/%d", HOME_LAT, HOME_LON, radius);
   for (int i = 0; i < 2; i++) {
     Serial.printf("[DIRECT] Trying %s...\n", apiNames[i]);
+    http.useHTTP10(true);
     http.begin(tlsClient, urls[i]);
     http.setTimeout(DIRECT_API_TIMEOUT);
     int code = http.GET();
@@ -248,45 +318,125 @@ int fetchAndParseDirectAPI() {
 
   WiFiClient* s = http.getStreamPtr();
   if (!s) { Serial.println("[DIRECT] Null stream"); http.end(); return -1; }
-
-  int newCount = 0;
-  int depth = 0;
-  AircraftState ac = {};
-  char key[16] = "", val[32] = "";
-  unsigned long deadline = millis() + DIRECT_API_TIMEOUT;
-  unsigned long lastWdt  = millis();
-  while (millis() < deadline) {
-    if (millis() - lastWdt > 5000) { esp_task_wdt_reset(); lastWdt = millis(); }
-    if (!wifiOk()) { Serial.println("[DIRECT] WiFi lost during stream"); break; }
-    if (!s->available()) { delay(5); continue; }
-    int c = s->read();
-    if (c == -1) break;
-    if (c == '"' && depth == 2) {
-      readQuotedString(s, key, sizeof(key), deadline);
-      while (s->available() && s->peek() != ':' && s->peek() != '"') s->read();
-      if (s->peek() == ':') s->read();
-      while (s->available() && (s->peek()==' '||s->peek()=='\t')) s->read();
-      int nxt = s->peek();
-      if (nxt == '"') {
-        s->read(); readQuotedString(s, val, sizeof(val), deadline); applyKV(ac, key, val);
-      } else if (nxt == '-' || (nxt >= '0' && nxt <= '9')) {
-        readNumber(s, val, sizeof(val)); applyKV(ac, key, val);
-      }
-      key[0] = 0;
-      continue;
-    }
-    if (c == '{') {
-      depth++;
-      if (depth == 2) { ac = {}; }
-    } else if (c == '}') {
-      if (depth == 2) commitAircraft(ac, newCount);
-      if (depth > 0) depth--;
-    }
-  }
+  int newCount = scanAircraftStream(s, DIRECT_API_TIMEOUT, "DIRECT");
   http.end();
   Serial.printf("[MEM] Direct scan done: %d free, found %d\n", ESP.getFreeHeap(), newCount);
-  sortFlightsByDist(newFlights, newCount);
   return newCount;
+}
+
+// ─── Fetch: home receiver (readsb/tar1090) over plain HTTP on the LAN ─
+// No TLS, so this takes well under a second instead of 7-8 s. The Pi is
+// found by mDNS, with an optional fixed-IP fallback (LOCAL_FEED_IP in
+// secrets.h). Failures back off so a dead Pi costs at most one short
+// connect attempt every few minutes.
+static IPAddress     s_localIp;
+static int           s_localFails   = 0;
+static unsigned long s_localRetryMs = 0;
+
+static bool localFeedReady() {
+  return LOCAL_FEED_ENABLED && (s_localFails == 0 || millis() >= s_localRetryMs);
+}
+
+static void localFeedFailed(const char* why) {
+  s_localIp = IPAddress();
+  s_localFails++;
+  unsigned long backoffMs = min(LOCAL_BACKOFF_MAX_MS, 30000UL * (1UL << min(s_localFails - 1, 4)));
+  s_localRetryMs = millis() + backoffMs;
+  Serial.printf("[LOCAL] %s, retry in %lu s (fail #%d)\n", why, backoffMs / 1000, s_localFails);
+}
+
+static bool resolveLocalFeed() {
+  if ((uint32_t)s_localIp != 0) return true;
+  IPAddress ip = MDNS.queryHost(LOCAL_FEED_MDNS, LOCAL_MDNS_TIMEOUT_MS);
+  if ((uint32_t)ip != 0) { s_localIp = ip; return true; }
+#ifdef LOCAL_FEED_IP
+  Serial.println("[LOCAL] mDNS lookup failed, using LOCAL_FEED_IP");
+  return s_localIp.fromString(LOCAL_FEED_IP);
+#else
+  return false;
+#endif
+}
+
+static int fetchFromLocal() {
+  unsigned long t0 = millis();
+  esp_task_wdt_reset();
+  if (!resolveLocalFeed()) { localFeedFailed("mDNS lookup failed"); return -1; }
+  WiFiClient tcp;
+  if (!tcp.connect(s_localIp, LOCAL_FEED_PORT, LOCAL_CONNECT_MS)) {
+    localFeedFailed("Connect failed");
+    return -1;
+  }
+  char url[96];
+  snprintf(url, sizeof(url), "http://%s:%d%s",
+           s_localIp.toString().c_str(), LOCAL_FEED_PORT, LOCAL_FEED_PATH);
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.begin(tcp, url);
+  http.setTimeout(LOCAL_CONNECT_MS * 2);
+  int code = http.GET();
+  esp_task_wdt_reset();
+  if (code != 200) {
+    http.end();
+    char why[24];
+    snprintf(why, sizeof(why), "HTTP %d", code);
+    localFeedFailed(why);
+    return -1;
+  }
+  int n = scanAircraftStream(http.getStreamPtr(), LOCAL_READ_TIMEOUT_MS, "LOCAL");
+  int size = http.getSize();
+  http.end();
+  esp_task_wdt_reset();
+  if (n < 0) { localFeedFailed("Bad body"); return -1; }
+  if (s_localFails) Serial.println("[LOCAL] Receiver back online");
+  s_localFails = 0;
+  Serial.printf("[LOCAL] OK %d B, %d in fence (%lu ms)\n", size, n, millis() - t0);
+  return n;
+}
+
+// ─── Route cache: proxy enrichment applied to local-feed flights ─
+// The receiver has no routes (and no reg/type unless tar1090's database is
+// on), so these come from a proxy fetch every ROUTE_REFRESH_MS and are
+// remembered by callsign.
+struct RouteEntry { char callsign[12]; char route[40]; char dep[6]; char arr[6];
+                    char reg[12]; char type[8]; unsigned long seen; };
+static RouteEntry    s_routes[ROUTE_CACHE_SIZE];
+static unsigned long s_lastProxyMs = 0;
+
+static void rememberRoutes(const Flight* f, int n) {
+  for (int i = 0; i < n; i++) {
+    if (!f[i].callsign[0] || !(f[i].route[0] || f[i].reg[0] || f[i].type[0])) continue;
+    int slot = 0;
+    for (int j = 0; j < ROUTE_CACHE_SIZE; j++) {
+      if (strcmp(s_routes[j].callsign, f[i].callsign) == 0) { slot = j; break; }
+      if (s_routes[j].seen < s_routes[slot].seen) slot = j;
+    }
+    RouteEntry& r = s_routes[slot];
+    strlcpy(r.callsign, f[i].callsign, sizeof(r.callsign));
+    strlcpy(r.route,    f[i].route,    sizeof(r.route));
+    strlcpy(r.dep,      f[i].dep,      sizeof(r.dep));
+    strlcpy(r.arr,      f[i].arr,      sizeof(r.arr));
+    strlcpy(r.reg,      f[i].reg,      sizeof(r.reg));
+    strlcpy(r.type,     f[i].type,     sizeof(r.type));
+    r.seen = millis() | 1;
+  }
+}
+
+static void applyRoutes(Flight* f, int n) {
+  for (int i = 0; i < n; i++) {
+    if (!f[i].callsign[0]) continue;
+    for (int j = 0; j < ROUTE_CACHE_SIZE; j++) {
+      const RouteEntry& r = s_routes[j];
+      if (strcmp(r.callsign, f[i].callsign) != 0) continue;
+      if (!f[i].route[0]) {
+        strlcpy(f[i].route, r.route, sizeof(f[i].route));
+        strlcpy(f[i].dep,   r.dep,   sizeof(f[i].dep));
+        strlcpy(f[i].arr,   r.arr,   sizeof(f[i].arr));
+      }
+      if (!f[i].reg[0])  strlcpy(f[i].reg,  r.reg,  sizeof(f[i].reg));
+      if (!f[i].type[0]) strlcpy(f[i].type, r.type, sizeof(f[i].type));
+      break;
+    }
+  }
 }
 
 // ─── Parse track JSON doc into flight state ───────────────
@@ -448,31 +598,62 @@ int extractFlights(DynamicJsonDocument& doc) {
   return newCount;
 }
 
-// ─── Flights, network part: proxy, then direct API (network task) ─
-// Touches only s_proxyBuf, newFlights and g_jsonDoc, which the main loop
-// leaves alone while a flights fetch is in progress.
+// ─── Flights, network part (network task) ──────────────
+// Order: home receiver on the LAN, then proxy, then direct API. While the
+// receiver is up the proxy is still fetched every ROUTE_REFRESH_MS, for
+// routes and the SD cache. Touches only s_proxyBuf, newFlights, g_jsonDoc
+// and the route cache, which the main loop leaves alone during a fetch.
+static int  s_proxyLen   = 0;
+static bool s_proxyFresh = false;
+
+static int fetchProxyFlights() {
+  s_proxyLen = 0;
+  int maxBlock = ESP.getMaxAllocHeap();
+  if (maxBlock < 8000) {
+    logTs("FETCH", "WARN: heap fragmented (maxblk %d), skipping proxy", maxBlock);
+    return -1;
+  }
+  int len = fetchFromProxy(s_proxyBuf, PROXY_BUF_SIZE);
+  if (len <= 0) return -1;
+  esp_task_wdt_reset();
+  int n = parsePayload(s_proxyBuf, len);
+  if (n < 0) return -1;
+  s_proxyLen = len;
+  s_proxyFresh = true;
+  s_lastProxyMs = millis();
+  rememberRoutes(newFlights, n);
+  return n;
+}
+
 static int fetchFlightsNet(int& src) {
   logTs("FETCH", "Start (heap %d, maxblk %d)", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
   memset(newFlights, 0, sizeof(newFlights));
-  int newCount = -1;
   src = 0;
+  s_proxyFresh = false;
   if (!wifiOk()) {
     logTs("FETCH", "WiFi not connected, skipping network");
     return -1;
   }
-  int maxBlock = ESP.getMaxAllocHeap();
-  if (maxBlock >= 8000) {
-    int len = fetchFromProxy(s_proxyBuf, PROXY_BUF_SIZE);
-    if (len > 0) {
-      esp_task_wdt_reset();
-      newCount = parsePayload(s_proxyBuf, len);
+  bool localUp = localFeedReady();
+  bool proxyDue = s_lastProxyMs == 0 || millis() - s_lastProxyMs >= ROUTE_REFRESH_MS;
+  bool proxyTried = !localUp || proxyDue;
+  int newCount = proxyTried ? fetchProxyFlights() : -1;
+  if (localUp) {
+    memset(newFlights, 0, sizeof(newFlights));
+    int n = fetchFromLocal();
+    if (n >= 0) {
+      applyRoutes(newFlights, n);
+      src = 3;
+      return n;
     }
-  } else {
-    logTs("FETCH", "WARN: heap fragmented (maxblk %d), skipping proxy", maxBlock);
+    memset(newFlights, 0, sizeof(newFlights));
+    if (!proxyTried)          newCount = fetchProxyFlights();
+    else if (s_proxyLen > 0)  newCount = parsePayload(s_proxyBuf, s_proxyLen);
   }
   if (newCount < 0) {
     logTs("FETCH", "Proxy empty/skipped, trying direct API...");
     esp_task_wdt_reset();
+    memset(newFlights, 0, sizeof(newFlights));
     newCount = fetchAndParseDirectAPI();
     if (newCount >= 0) src = 1;
   }
@@ -482,7 +663,7 @@ static int fetchFlightsNet(int& src) {
 // ─── Flights, main-loop part: SD cache fallback + render ─
 static void applyFlights(int newCount, int src) {
   bool fromCache = false;
-  if (newCount >= 0 && src == 0) writeCache(s_proxyBuf);
+  if (s_proxyFresh) writeCache(s_proxyBuf);
 
   if (newCount < 0) {
     logTs("FETCH", "Network failed, trying SD cache...");
