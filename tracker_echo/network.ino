@@ -393,16 +393,18 @@ static int fetchFromLocal() {
   return n;
 }
 
-// ─── Route cache: proxy routes applied to local-feed flights ─
-// The receiver has no route data, so routes come from a proxy fetch every
-// ROUTE_REFRESH_MS and are remembered by callsign.
-struct RouteEntry { char callsign[12]; char route[40]; char dep[6]; char arr[6]; unsigned long seen; };
+// ─── Route cache: proxy enrichment applied to local-feed flights ─
+// The receiver has no routes (and no reg/type unless tar1090's database is
+// on), so these come from a proxy fetch every ROUTE_REFRESH_MS and are
+// remembered by callsign.
+struct RouteEntry { char callsign[12]; char route[40]; char dep[6]; char arr[6];
+                    char reg[12]; char type[8]; unsigned long seen; };
 static RouteEntry    s_routes[ROUTE_CACHE_SIZE];
 static unsigned long s_lastProxyMs = 0;
 
 static void rememberRoutes(const Flight* f, int n) {
   for (int i = 0; i < n; i++) {
-    if (!f[i].callsign[0] || !f[i].route[0]) continue;
+    if (!f[i].callsign[0] || !(f[i].route[0] || f[i].reg[0] || f[i].type[0])) continue;
     int slot = 0;
     for (int j = 0; j < ROUTE_CACHE_SIZE; j++) {
       if (strcmp(s_routes[j].callsign, f[i].callsign) == 0) { slot = j; break; }
@@ -413,18 +415,25 @@ static void rememberRoutes(const Flight* f, int n) {
     strlcpy(r.route,    f[i].route,    sizeof(r.route));
     strlcpy(r.dep,      f[i].dep,      sizeof(r.dep));
     strlcpy(r.arr,      f[i].arr,      sizeof(r.arr));
+    strlcpy(r.reg,      f[i].reg,      sizeof(r.reg));
+    strlcpy(r.type,     f[i].type,     sizeof(r.type));
     r.seen = millis() | 1;
   }
 }
 
 static void applyRoutes(Flight* f, int n) {
   for (int i = 0; i < n; i++) {
-    if (!f[i].callsign[0] || f[i].route[0]) continue;
+    if (!f[i].callsign[0]) continue;
     for (int j = 0; j < ROUTE_CACHE_SIZE; j++) {
-      if (strcmp(s_routes[j].callsign, f[i].callsign) != 0) continue;
-      strlcpy(f[i].route, s_routes[j].route, sizeof(f[i].route));
-      strlcpy(f[i].dep,   s_routes[j].dep,   sizeof(f[i].dep));
-      strlcpy(f[i].arr,   s_routes[j].arr,   sizeof(f[i].arr));
+      const RouteEntry& r = s_routes[j];
+      if (strcmp(r.callsign, f[i].callsign) != 0) continue;
+      if (!f[i].route[0]) {
+        strlcpy(f[i].route, r.route, sizeof(f[i].route));
+        strlcpy(f[i].dep,   r.dep,   sizeof(f[i].dep));
+        strlcpy(f[i].arr,   r.arr,   sizeof(f[i].arr));
+      }
+      if (!f[i].reg[0])  strlcpy(f[i].reg,  r.reg,  sizeof(f[i].reg));
+      if (!f[i].type[0]) strlcpy(f[i].type, r.type, sizeof(f[i].type));
       break;
     }
   }
