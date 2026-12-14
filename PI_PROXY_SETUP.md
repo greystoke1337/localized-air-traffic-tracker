@@ -281,7 +281,7 @@ The Pi has an RTL-SDR dongle and feeds live ADS-B data to two networks:
 
 | Service | Software | Dashboard |
 |---------|----------|-----------|
-| FlightAware | `piaware` (dump1090 + feeder daemon) | flightaware.com/adsb/stats |
+| FlightAware | `piaware` feeder daemon (decoding by `readsb`) | flightaware.com/adsb/stats |
 | FlightRadar24 | `fr24feed` | flightradar24.com/account/feed-stats |
 
 Both services run as system daemons (systemd), not PM2, and start automatically on boot.

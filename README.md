@@ -149,11 +149,26 @@ Echo and Foxtrot use a 3-tier fallback cascade: Railway proxy → direct airplan
 
 ## Pi — Raspberry Pi 3B+ (ADS-B feeder + 3.5" TFT display)
 
-A headless Raspberry Pi (`airplanes.local`) with an RTL-SDR dongle receiving raw ADS-B signals and feeding them live to FlightAware and FlightRadar24 (`piaware` + `fr24feed`, both systemd services). It also renders a dashboard to a 3.5" TFT via framebuffer.
+A headless Raspberry Pi (`airplanes.local`) with an RTL-SDR dongle receiving raw ADS-B signals. It decodes them with `readsb` (with a `tar1090` web map) and feeds them live to FlightAware and FlightRadar24 (`piaware` + `fr24feed`, both systemd services). It also renders a dashboard to a 3.5" TFT via framebuffer.
+
+The receiver setup and its Airbus ECAM-style screen UI live in a companion repo: **[adsb_receiver](https://github.com/greystoke1337/adsb_receiver)**.
 
 Two auto-rotating pages (15-second cycle): **Flights** — up to 2 closest aircraft with callsign, altitude, distance, route, phase, colour-coded. **Stats** — Railway proxy health, API status for all 3 ADS-B sources, 24-hour traffic histogram.
 
 Source: [`pi-display/`](pi-display/)
+
+---
+
+## Ecosystem
+
+Overhead Tracker is one half of a small aviation setup:
+
+| Project | What it does |
+|---|---|
+| **This repo** | Web app, Railway proxy, and the Echo / Foxtrot / Delta / Golf displays, built on public ADS-B feeds (adsb.lol, adsb.fi, airplanes.live) |
+| **[adsb_receiver](https://github.com/greystoke1337/adsb_receiver)** | Home ADS-B receiver: Raspberry Pi 3B+ + RTL-SDR running `readsb` / `tar1090`, feeding FlightAware and FlightRadar24, with an ECAM-style 3.5" status screen |
+
+The two meet in a couple of places: the Pi display reads the receiver's local `readsb` data, and Delta pulls receiver stats from `tar1090` on the local network. Everything else uses the public feeds via the proxy.
 
 ---
 
