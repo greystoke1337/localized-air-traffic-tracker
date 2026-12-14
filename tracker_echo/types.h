@@ -57,6 +57,8 @@ struct AircraftState {
   char  dep[6], arr[6], squawk[6];
   float lat, lon;
   int   alt, speed, vs, track;
+  float seenPos;
+  bool  hasBaroRate;
 };
 
 // ─── Airline lookup ───────────────────────────────────

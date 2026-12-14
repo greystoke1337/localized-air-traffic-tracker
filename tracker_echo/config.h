@@ -2,7 +2,7 @@
 #include "board.h"
 
 // ─── Firmware version ────────────────────────────────
-#define FW_VERSION "1.0.0"
+#define FW_VERSION "1.1.0"
 
 // ─── Feature flags ───────────────────────────────────
 #ifdef BOARD_2P8
@@ -91,6 +91,20 @@
 // ─── Direct API robustness ────────────────────────────
 #define DIRECT_API_MIN_HEAP  40000  // 40 KB minimum free heap for TLS
 #define DIRECT_API_TIMEOUT   8000   // reduced from 12 s (WDT is 30 s)
+
+// ─── Local receiver feed (home ADS-B Pi, plain HTTP on the LAN) ───
+// Set LOCAL_FEED_IP in secrets.h to fall back to a fixed address when mDNS fails.
+#define LOCAL_FEED_ENABLED     1
+#define LOCAL_FEED_MDNS        "airplanes"   // airplanes.local
+#define LOCAL_FEED_PORT        80
+#define LOCAL_FEED_PATH        "/tar1090/data/aircraft.json"
+#define LOCAL_MDNS_TIMEOUT_MS  1500
+#define LOCAL_CONNECT_MS       1500
+#define LOCAL_READ_TIMEOUT_MS  8000
+#define LOCAL_BACKOFF_MAX_MS   300000UL
+#define MAX_SEEN_POS_SECS      30     // drop aircraft whose last position is older
+#define ROUTE_REFRESH_MS       60000UL  // proxy fetch for routes while the local feed is up
+#define ROUTE_CACHE_SIZE       32
 
 // ─── Session log ──────────────────────────────────────
 #define MAX_LOGGED   200

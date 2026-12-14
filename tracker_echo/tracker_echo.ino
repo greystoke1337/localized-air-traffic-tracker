@@ -41,6 +41,7 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <ArduinoOTA.h>
+#include <ESPmDNS.h>
 #include <esp_task_wdt.h>
 #include "secrets.h"
 #include "config.h"
@@ -104,7 +105,7 @@ int           flightIndex  = 0;
 int           countdown    = REFRESH_SECS;
 bool          isFetching   = false;
 bool          usingCache   = false;
-int           dataSource   = 0;  // 0=proxy, 1=direct API, 2=cache
+int           dataSource   = 0;  // 0=proxy, 1=direct API, 2=cache, 3=local receiver
 unsigned long lastTick     = 0;
 unsigned long lastCycle    = 0;
 time_t        cacheTimestamp = 0;

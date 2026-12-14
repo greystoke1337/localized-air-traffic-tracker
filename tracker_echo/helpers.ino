@@ -106,7 +106,8 @@ void toUpperStr(char* s) {
 }
 
 const char* dataSourceLabel() {
-  return dataSource == 2 ? "cache" : dataSource == 1 ? "direct" : "proxy";
+  static const char* labels[] = { "proxy", "direct", "cache", "local" };
+  return labels[dataSource & 3];
 }
 
 void sortFlightsByDist(Flight* f, int count) {

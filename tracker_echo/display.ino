@@ -76,7 +76,7 @@ void drawStatusBar() {
   } else if (isFetching) {
     snprintf(buf, sizeof(buf), "  SCANNING AIRSPACE...");
   } else if (flightCount == 0) {
-    const char* src = dataSource==2 ? "CACHE" : dataSource==1 ? "DIRECT" : "PROXY";
+    const char* src = dataSource==3 ? "LOCAL" : dataSource==2 ? "CACHE" : dataSource==1 ? "DIRECT" : "PROXY";
     snprintf(buf, sizeof(buf), "  CLEAR SKIES   SRC:%s   NEXT:%ds   H:%d",
              src, countdown, ESP.getFreeHeap());
   } else if (dataSource == 2 && cacheTimestamp > 0) {
@@ -89,7 +89,7 @@ void drawStatusBar() {
       snprintf(buf, sizeof(buf), "  AC %d/%d   SRC:CACHE(%ldh%ldm)   NEXT:%ds",
                flightIndex+1, flightCount, ageSec/3600, (ageSec%3600)/60, countdown);
   } else {
-    const char* src = dataSource==2 ? "CACHE" : dataSource==1 ? "DIRECT" : "PROXY";
+    const char* src = dataSource==3 ? "LOCAL" : dataSource==2 ? "CACHE" : dataSource==1 ? "DIRECT" : "PROXY";
     snprintf(buf, sizeof(buf), "  AC %d/%d   SRC:%s   NEXT:%ds   H:%d",
              flightIndex+1, flightCount, src, countdown, ESP.getFreeHeap());
   }
