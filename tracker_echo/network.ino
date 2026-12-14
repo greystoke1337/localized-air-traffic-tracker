@@ -805,7 +805,7 @@ static void netWorker(void*) {
     uint32_t jobs = 0;
     xTaskNotifyWait(0, UINT32_MAX, &jobs, pdMS_TO_TICKS(1000));
     esp_task_wdt_reset();
-    if (!jobs) continue;
+    if (!jobs || otaActive) continue;
     if (jobs & NET_HEARTBEAT) sendHeartbeat();
     if (jobs & NET_TRACK)     s_trackOk = getTrackBody(s_trackBody, sizeof(s_trackBody));
     if (jobs & NET_FLIGHTS)   s_flightResult = fetchFlightsNet(s_flightSrc);

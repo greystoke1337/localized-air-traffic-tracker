@@ -21,6 +21,8 @@
 ./build.sh proxy-host <ip> [port]   # patch PROXY_HOST, compile, flash
 ```
 
+OTA needs `#define OTA_PASSWORD "..."` in `secrets.h` (gitignored; without it OTA is off). `build.sh ota` reads it from there or from `$OTA_PASSWORD`, targets `overhead-tracker.local:3232` (override with `OVERHEAD_TRACKER_IP`), and the device must already run an OTA-capable build. During an upload the net task is paused and `loop()` is blocked inside `ArduinoOTA.handle()`; `onProgress` feeds the watchdog.
+
 Pre-push: `./build.sh safe`. Preview layout changes with `tft-preview.html` before flashing.
 
 ## Stress Testing

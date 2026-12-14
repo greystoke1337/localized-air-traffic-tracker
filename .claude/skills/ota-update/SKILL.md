@@ -72,6 +72,8 @@ cd /c/Users/maxim/localized-air-traffic-tracker && OVERHEAD_TRACKER_IP=<IP> ./bu
 
 ## Troubleshooting
 
+- **"No OTA password"** / **"Authentication Failed"** → `tracker_echo/secrets.h` needs `#define OTA_PASSWORD "..."` matching the password in the firmware running on the device. Changing it requires one USB flash.
+
 - **"espota not found"** → The ESP32 core may be missing or at a different path. Check `find ~/Library/Arduino15/packages/esp32 -name "espota.py"` (macOS) or set `ESPOTA` env var.
 - **"No response from device"** → ESP32 may not be on the network. Verify it's connected to WiFi and reachable: `ping overhead-tracker.local`
 - **"env: python: No such file or directory"** → espota.py needs `python` in PATH. Run: `ln -sf $(which python3) ~/bin/python`

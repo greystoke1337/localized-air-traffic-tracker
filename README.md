@@ -81,7 +81,7 @@ Standalone physical trackers that poll the proxy — no browser needed.
 ./build.sh test     # run desktop logic tests (no hardware needed)
 ```
 
-**Over-the-air updates:** after the first USB flash, the device advertises itself as `overhead-tracker.local` via mDNS. Run `./build.sh ota` to compile and upload wirelessly. The TFT displays a green progress bar during the update.
+**Over-the-air updates:** add `#define OTA_PASSWORD "..."` to `tracker_echo/secrets.h` (gitignored) and flash once over USB. After that the device advertises itself as `overhead-tracker.local` via mDNS and `./build.sh ota` compiles and uploads wirelessly, reading the password from `secrets.h` (or `OTA_PASSWORD` in the environment). Set `OVERHEAD_TRACKER_IP=x.x.x.x` if mDNS does not resolve. The TFT shows a progress bar and the device restarts when the upload finishes. Without `OTA_PASSWORD` the firmware leaves OTA off.
 
 **Pin to a specific flight:** [overheadtracker.com/track](https://overheadtracker.com/track) — enter a callsign to have Echo track that flight by callsign (direct ADS-B lookup, not geofence-based) until you stop it. Session state lives on the proxy (`POST`/`GET`/`DELETE /track`); Echo polls it and overrides its normal overhead display while a session is active.
 
