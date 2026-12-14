@@ -319,7 +319,9 @@ void renderFlight(const Flight& f) {
   drawStatusBar();
 }
 
-// ─── renderWeather sub-renderers ─────────────────────
+// ─── renderWeather ───────────────────────────────────
+
+#ifdef BOARD_2P8
 
 static void renderWeatherClock(int& cy, struct tm* t, bool fresh, bool ntpOk) {
   char timeBuf[8];
@@ -471,6 +473,140 @@ void renderWeather() {
   renderWeatherRows(10, W/2 + 10, cy, t, fresh);
   drawStatusBar();
 }
+
+#else  // BOARD_4P0: large type for reading across a room
+
+#define WX_PAD      14
+#define WX_CLK_Y    (CONTENT_Y + 8)
+#define WX_SEP1_Y   (CONTENT_Y + 66)
+#define WX_TEMP_Y   (CONTENT_Y + 74)
+#define WX_SEP2_Y   (CONTENT_Y + 130)
+#define WX_COND_Y   (CONTENT_Y + 138)
+#define WX_SEP3_Y   (CONTENT_Y + 170)
+#define WX_TILE_Y   (CONTENT_Y + 178)
+#define WX_TILE_W   (W / 4)
+#define WX_FEELS_X  (W / 2 + 20)
+
+static void wxPrintAt(int x, int y, int ts, uint16_t col, const char* s) {
+  tft.setTextSize(ts);
+  tft.setTextColor(col, C_BG);
+  tft.setCursor(x, y);
+  tft.print(s);
+}
+
+// "26.5°C": value at size ts, degree ring and C at roughly half size
+static void wxPrintTemp(int x, int y, int ts, uint16_t col, float v) {
+  char buf[12];
+  snprintf(buf, sizeof(buf), "%.1f", v);
+  wxPrintAt(x, y, ts, col, buf);
+  int ux = x + strlen(buf) * 6 * ts + ts;
+  int r  = ts <= 3 ? 3 : ts - 1;
+  tft.drawCircle(ux + r, y + r, r, col);
+  tft.drawCircle(ux + r, y + r, r - 1, col);
+  wxPrintAt(ux + 2 * r + 3, y, (ts + 1) / 2, col, "C");
+}
+
+static void wxSep(int y) {
+  tft.drawFastHLine(WX_PAD, y, W - 2 * WX_PAD, C_DIM);
+}
+
+static void renderWeatherClock(struct tm* t, bool ntpOk) {
+  char buf[20];
+  if (ntpOk) snprintf(buf, sizeof(buf), "%02d:%02d", t->tm_hour, t->tm_min);
+  else       strlcpy(buf, "--:--", sizeof(buf));
+  wxPrintAt(WX_PAD, WX_CLK_Y, 7, C_AMBER, buf);
+  tft.fillRect(W / 2, WX_CLK_Y, W / 2, WX_SEP1_Y - WX_CLK_Y, C_BG);
+  if (!ntpOk) return;
+  const char* dayNames[] = {"SUNDAY","MONDAY","TUESDAY","WEDNESDAY","THURSDAY","FRIDAY","SATURDAY"};
+  const char* monNames[] = {"JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"};
+  const char* day = dayNames[t->tm_wday];
+  int ts = strlen(day) > 7 ? 2 : 3;
+  wxPrintAt(W - WX_PAD - strlen(day) * 6 * ts, WX_CLK_Y + 2 + (3 - ts) * 8, ts, C_LABEL, day);
+  snprintf(buf, sizeof(buf), "%d %s", t->tm_mday, monNames[t->tm_mon]);
+  wxPrintAt(W - WX_PAD - strlen(buf) * 18, WX_CLK_Y + 30, 3, C_AMBER, buf);
+}
+
+static void renderWxTemps() {
+  tft.fillRect(0, WX_TEMP_Y, W, WX_SEP2_Y - WX_TEMP_Y, C_BG);
+  wxPrintTemp(WX_PAD, WX_TEMP_Y, 6, C_AMBER, wxData.temp);
+  wxPrintAt(WX_FEELS_X, WX_TEMP_Y + 2, 2, C_LABEL, "FEELS LIKE");
+  wxPrintTemp(WX_FEELS_X, WX_TEMP_Y + 24, 3, C_AMBER, wxData.feels_like);
+}
+
+static void renderWxCondition() {
+  tft.fillRect(0, WX_COND_Y, W, WX_SEP3_Y - WX_COND_Y, C_BG);
+  char buf[sizeof(wxData.condition)];
+  strlcpy(buf, wxData.condition, sizeof(buf));
+  for (int i = 0; buf[i]; i++) buf[i] = toupper((unsigned char)buf[i]);
+  int len = strlen(buf);
+  int ts  = len * 18 <= W - 2 * WX_PAD ? 3 : 2;
+  wxPrintAt((W - len * 6 * ts) / 2, WX_COND_Y + (3 - ts) * 4, ts, C_YELLOW, buf);
+}
+
+static void wxTile(int i, const char* label, const char* value, uint16_t col) {
+  int x = i * WX_TILE_W;
+  tft.fillRect(x, WX_TILE_Y, WX_TILE_W, CONTENT_Y + CONTENT_H - WX_TILE_Y, C_BG);
+  if (i > 0) tft.drawFastVLine(x, WX_TILE_Y, 52, C_DIM);
+  wxPrintAt(x + (WX_TILE_W - strlen(label) * 12) / 2, WX_TILE_Y, 2, C_LABEL, label);
+  int vts = strlen(value) * 18 <= WX_TILE_W - 6 ? 3 : 2;
+  wxPrintAt(x + (WX_TILE_W - strlen(value) * 6 * vts) / 2, WX_TILE_Y + 24 + (3 - vts) * 4, vts, col, value);
+}
+
+static void renderWxTiles(struct tm* t) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%d%%", wxData.humidity);
+  wxTile(0, "HUMID", buf, C_AMBER);
+  snprintf(buf, sizeof(buf), "%.0f %s", wxData.wind_speed, wxData.wind_cardinal);
+  wxTile(1, "WIND KMH", buf, C_AMBER);
+  uint16_t uvCol = wxData.uv_index < 3.0f ? C_GREEN :
+                   wxData.uv_index < 6.0f ? C_YELLOW :
+                   wxData.uv_index < 8.0f ? C_AMBER  : C_RED;
+  snprintf(buf, sizeof(buf), "%.1f", wxData.uv_index);
+  wxTile(2, "UV", buf, uvCol);
+  if (!wxData.tide_time[0]) { wxTile(3, "TIDE", "---", C_DIM); return; }
+  int tideH = (wxData.tide_time[0]-'0')*10 + (wxData.tide_time[1]-'0');
+  int tideM = (wxData.tide_time[3]-'0')*10 + (wxData.tide_time[4]-'0');
+  int diff  = tideH * 60 + tideM - (t->tm_hour * 60 + t->tm_min);
+  if (diff < 0) diff += 1440;
+  char label[12];
+  snprintf(label, sizeof(label), "%c%s %.1fM", wxData.tide_is_high ? 0x18 : 0x19,
+           wxData.tide_is_high ? "HI" : "LO", wxData.tide_height);
+  if (diff > 0 && diff < 1440) {
+    if (diff >= 60) snprintf(buf, sizeof(buf), "%dh%02d", diff / 60, diff % 60);
+    else            snprintf(buf, sizeof(buf), "%dm", diff);
+  } else {
+    strlcpy(buf, wxData.tide_time, sizeof(buf));
+  }
+  wxTile(3, label, buf, wxData.tide_is_high ? C_TIDE_HI : C_TIDE_LO);
+}
+
+void renderWeather() {
+  bool fresh = (previousScreen != SCREEN_WEATHER);
+  if (fresh) { drawHeader(); tft.fillRect(0, CONTENT_Y, W, CONTENT_H, C_BG); }
+  previousScreen = SCREEN_WEATHER;
+  drawNavBar();
+  time_t utcNow   = time(NULL);
+  bool   ntpOk    = utcNow > 1000000000UL;
+  time_t localNow = (ntpOk && wxReady && wxData.utc_offset_secs != 0)
+                      ? utcNow + wxData.utc_offset_secs : utcNow;
+  struct tm* t = gmtime(&localNow);
+  renderWeatherClock(t, ntpOk);
+  wxSep(WX_SEP1_Y);
+  if (!wxReady) {
+    tft.fillRect(0, WX_SEP1_Y + 1, W, CONTENT_Y + CONTENT_H - WX_SEP1_Y - 1, C_BG);
+    wxPrintAt(WX_PAD, WX_TEMP_Y + 16, 3, C_LABEL, "WEATHER LOADING...");
+    drawStatusBar();
+    return;
+  }
+  renderWxTemps();
+  wxSep(WX_SEP2_Y);
+  renderWxCondition();
+  wxSep(WX_SEP3_Y);
+  renderWxTiles(t);
+  drawStatusBar();
+}
+
+#endif
 
 // ─── Boot sequence ────────────────────────────────────
 static int bootLineY = BP_BOOT_LINE_Y0;
