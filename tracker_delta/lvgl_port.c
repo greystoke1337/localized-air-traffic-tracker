@@ -28,13 +28,7 @@ static lv_obj_t *g_dash_scr        = NULL;
 static lv_obj_t *g_boot_status_lbl = NULL;
 
 static uint16_t *trans_buf_1 = NULL;
-static uint16_t *trans_buf_2 = NULL;
-#if (Rotated == USER_DISP_ROT_90)
-#define CHUNK_BYTES (LVGL_DMA_BUFF_LEN / 2)   /* two half-size buffers = same RAM as one */
-#else
-#define CHUNK_BYTES LVGL_DMA_BUFF_LEN         /* the unrotated path copies whole DMA-length chunks */
-#endif
-static SemaphoreHandle_t flush_done_semaphore;   /* used by the unrotated flush path only */
+static SemaphoreHandle_t flush_done_semaphore;
 static volatile uint32_t s_flush_us_last = 0, s_flush_us_max = 0;
 
 #define LCD_BIT_PER_PIXEL 16
@@ -69,35 +63,33 @@ static void example_lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uin
 #endif
 #if (Rotated == USER_DISP_ROT_90)
     /* Full-frame render (640x172, landscape) -> panel rows (172 px wide, 640 tall).
-       Rotate 270, byte-swap and copy in one pass straight into two DMA chunk
-       buffers, so filling one chunk overlaps the QSPI send of the other.
-       No semaphore wait: esp_lcd's SPI tx_color first waits for the previous
-       colour transfer, so once draw_bitmap(k) returns chunk k-1 has gone out
-       and its buffer (reused for chunk k+1) is free.
-       Mapping matches lv_draw_sw_rotate(270): panel row r = source column r,
-       panel column 171 - y = source row y. */
+       Rotate 270 and byte-swap straight into the DMA chunk buffer (no separate
+       full-frame rotate pass in PSRAM). Same send/semaphore sequence as the
+       original Waveshare flush. Mapping matches lv_draw_sw_rotate(270): panel
+       row r = source column r, panel column 171 - y = source row y. */
     (void)area;
     int64_t t0 = esp_timer_get_time();
     const uint16_t *src = (const uint16_t *)color_p;
     const int src_w  = EXAMPLE_LCD_V_RES;            /* 640 */
     const int src_h  = EXAMPLE_LCD_H_RES;            /* 172 */
-    const int rows   = CHUNK_BYTES / (src_h * 2);   /* panel rows per chunk */
+    const int rows   = LVGL_DMA_BUFF_LEN / (src_h * 2);   /* panel rows per chunk */
     const int chunks = src_w / rows;
-    uint16_t *bufs[2] = { trans_buf_1, trans_buf_2 };
+    xSemaphoreGive(flush_done_semaphore);
     for (int k = 0; k < chunks; k++) {
-        uint16_t *dst = bufs[k & 1];
+        xSemaphoreTake(flush_done_semaphore, portMAX_DELAY);
         int r0 = k * rows;
         for (int y = 0; y < src_h; y++) {
             const uint16_t *s_row = src + y * src_w + r0;
-            uint16_t *d = dst + (src_h - 1 - y);
+            uint16_t *d = trans_buf_1 + (src_h - 1 - y);
             for (int r = 0; r < rows; r++) {
                 uint16_t v = s_row[r];
                 *d = (uint16_t)((v >> 8) | (v << 8));
                 d += src_h;
             }
         }
-        esp_lcd_panel_draw_bitmap(panel_handle, 0, r0, src_h, r0 + rows, dst);
+        esp_lcd_panel_draw_bitmap(panel_handle, 0, r0, src_h, r0 + rows, trans_buf_1);
     }
+    xSemaphoreTake(flush_done_semaphore, portMAX_DELAY);
     uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
     s_flush_us_last = us;
     if (us > s_flush_us_max) s_flush_us_max = us;
@@ -982,7 +974,11 @@ static void build_dashboard(lv_obj_t *scr)
 /* ── Called from .ino after WiFi is ready — switches to dashboard screen ────── */
 void lvgl_switch_to_dashboard(void)
 {
-    if (!example_lvgl_lock(2000)) return;
+    if (!example_lvgl_lock(10000)) {
+        ESP_LOGE(TAG, "dashboard: LVGL lock timeout");
+        printf("[BOOT] dashboard switch failed: LVGL lock timeout\n");
+        return;
+    }
     g_dash_scr = lv_obj_create(NULL);
     build_dashboard(g_dash_scr);
     lv_timer_create(ui_timer_cb, 1000, NULL);
@@ -1342,9 +1338,8 @@ void lvgl_port_init(void)
     uint8_t *buffer_2 = (uint8_t *)heap_caps_malloc(BUFF_SIZE, MALLOC_CAP_SPIRAM);
     assert(buffer_1);
     assert(buffer_2);
-    trans_buf_1 = (uint16_t *)heap_caps_malloc(CHUNK_BYTES, MALLOC_CAP_DMA);
-    trans_buf_2 = (uint16_t *)heap_caps_malloc(CHUNK_BYTES, MALLOC_CAP_DMA);
-    assert(trans_buf_1 && trans_buf_2);
+    trans_buf_1 = (uint16_t *)heap_caps_malloc(LVGL_DMA_BUFF_LEN, MALLOC_CAP_DMA);
+    assert(trans_buf_1);
     lv_display_set_buffers(disp, buffer_1, buffer_2, BUFF_SIZE, LV_DISPLAY_RENDER_MODE_FULL);
     lv_display_set_user_data(disp, panel);
 #if (Rotated == USER_DISP_ROT_90)
