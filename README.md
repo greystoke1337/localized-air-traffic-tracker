@@ -105,7 +105,7 @@ Desk assistant with ECAM-style pages that rotate on their own: proxy server stat
 
 ```bash
 ./build.sh delta         # compile + auto-detect port + upload via USB (COM8)
-./build.sh delta compile # compile only
+./build.sh delta-compile # compile only
 ```
 
 ### Golf — Adafruit Matrix Portal M4 (64×32 HUB75 LED matrix)

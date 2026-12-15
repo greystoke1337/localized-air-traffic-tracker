@@ -5,8 +5,8 @@ Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`
 ## Build & Flash
 
 ```bash
-./build.sh delta           # compile + upload to COM8
-./build.sh delta compile   # compile only
+./build.sh delta [COMx]    # compile + upload (COM8 default; has also enumerated as COM4)
+./build.sh delta-compile   # compile only
 ```
 
 - FQBN: `esp32:esp32:esp32s3:PSRAM=opi,USBMode=hwcdc,CDCOnBoot=cdc,...` (see `build.sh` for exact string)
