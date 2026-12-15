@@ -45,6 +45,14 @@ static void handleSysLine(const char *line)
     if (s.cores >= SYS_CORES) break;
     s.core[s.cores++] = c.as<float>();
   }
+  s.fans = 0;
+  for (JsonArrayConst f : o["fans"].as<JsonArrayConst>()) {
+    if (s.fans >= SYS_FANS) break;
+    strlcpy(s.fan_name[s.fans], f[0] | "FAN", sizeof(s.fan_name[0]));
+    s.fan_rpm[s.fans]  = f[1] | 0;
+    s.fan_duty[s.fans] = f[2].is<float>() ? f[2].as<float>() : -1.0f;
+    s.fans++;
+  }
   lvgl_set_sys(&s);
   s_sys_count++;
   s_sys_last_ms = millis();

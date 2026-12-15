@@ -427,6 +427,7 @@ static lv_obj_t  *g_sys_graph = NULL;
 static lv_obj_t  *g_sys_fill[3];          /* CPU, GPU, RAM load bars */
 static lv_obj_t  *g_sys_nodata[VIEW_COUNT];
 static lv_obj_t  *g_sys_cores_lbl = NULL;
+static lv_obj_t  *g_fan_row[SYS_FANS], *g_fan_name[SYS_FANS], *g_fan_val[SYS_FANS], *g_fan_fill[SYS_FANS];
 static uint32_t   g_sys_last_ms = 0;
 static bool       g_sys_seen    = false;
 static lv_obj_t  *g_srv_graph = NULL, *g_snd_graph = NULL, *g_spec_graph = NULL, *g_wave_graph = NULL;
@@ -559,7 +560,9 @@ static void build_trend(lv_obj_t *view)
 
 /* ── SYS page (PC stats from the companion app) ─────────────────────────── */
 #define SYS_BAR_W   (CELL_W - 20)
-#define SYS_GRAPH_W 430
+#define SYS_GRAPH_W 230
+#define FAN_X       258
+#define FAN_W       180
 
 static void build_sys_bars(lv_obj_t *view)
 {
@@ -573,11 +576,26 @@ static void build_sys_bars(lv_obj_t *view)
 static void build_sys_alt(lv_obj_t *view)
 {
     const lv_font_t *f12 = &lv_font_montserrat_12;
-    g_sys_cores_lbl = mk_label(view, "LOAD PER CPU THREAD", f12, ECAM_CYAN, TREND_X, 4);
+    g_sys_cores_lbl = mk_label(view, "CPU THREADS", f12, ECAM_CYAN, TREND_X, 4);
     mk_box(view, TREND_X, TREND_BASE, SYS_GRAPH_W, 1, 0x404040);
     g_sys_graph = mk_bargraph(view, &g_sys_bg, TREND_X, TREND_BASE - TREND_MAX_H, SYS_GRAPH_W, TREND_MAX_H,
                               SYS_CORES, 10, 13, false, false, ECAM_GREEN);
     g_sys_bg.n = 0;
+
+    mk_box(view, 248, 6, 1, BODY_H - 12, 0x303030);
+    for (int r = 0; r < SYS_FANS; r++) {
+        lv_obj_t *row = mk_box(view, FAN_X, 4 + r * 32, FAN_W, 28, 0x000000);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        g_fan_name[r] = mk_label(row, "", f12, ECAM_CYAN, 0, 1);
+        g_fan_val[r]  = mk_label(row, "", f12, ECAM_GREEN, 0, 1);
+        lv_obj_set_width(g_fan_val[r], FAN_W - 70);
+        lv_obj_set_style_text_align(g_fan_val[r], LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_x(g_fan_val[r], 70);
+        mk_box(row, 0, 19, FAN_W, 5, 0x303030);
+        g_fan_fill[r] = mk_box(row, 0, 19, 1, 5, ECAM_GREEN);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+        g_fan_row[r] = row;
+    }
 
     static const char *side_lbl[4] = { "CPU CLOCK", "GPU POWER", "DISK C:", "PC UPTIME" };
     mk_box(view, 448, 6, 1, BODY_H - 12, 0x303030);
@@ -1067,14 +1085,33 @@ void lvgl_set_sys(const lvgl_sys_t *s)
 
     int n = s->cores < 0 ? 0 : (s->cores > SYS_CORES ? SYS_CORES : s->cores);
     g_sys_bg.n = n;
+    if (n > 0) {
+        int step = SYS_GRAPH_W / n;
+        g_sys_bg.step  = step > 16 ? 16 : step;
+        g_sys_bg.bar_w = g_sys_bg.step > 3 ? g_sys_bg.step - 2 : 1;
+    }
     for (int i = 0; i < n; i++) {
         float v = s->core[i] < 0 ? 0 : (s->core[i] > 100 ? 100 : s->core[i]);
         g_sys_bg.h[i] = (int16_t)(v * TREND_MAX_H / 100);
         g_sys_bg.color[i] = level_color(v, 85, 95);
     }
-    snprintf(buf, sizeof(buf), "LOAD PER CPU THREAD (%d)", n);
+    snprintf(buf, sizeof(buf), "CPU THREADS (%d)", n);
     lv_label_set_text(g_sys_cores_lbl, buf);
     lv_obj_invalidate(g_sys_graph);
+
+    for (int r = 0; r < SYS_FANS; r++) {
+        if (r >= s->fans) { lv_obj_add_flag(g_fan_row[r], LV_OBJ_FLAG_HIDDEN); continue; }
+        lv_obj_clear_flag(g_fan_row[r], LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(g_fan_name[r], s->fan_name[r]);
+        float duty = s->fan_duty[r];
+        if (s->fan_rpm[r] <= 0)  snprintf(buf, sizeof(buf), "STOPPED");
+        else if (duty >= 0)      snprintf(buf, sizeof(buf), "%d RPM  %.0f%%", s->fan_rpm[r], duty);
+        else                     snprintf(buf, sizeof(buf), "%d RPM", s->fan_rpm[r]);
+        lv_label_set_text(g_fan_val[r], buf);
+        lv_obj_set_style_text_color(g_fan_val[r], lv_color_hex(s->fan_rpm[r] > 0 ? ECAM_GREEN : ECAM_WHITE), 0);
+        int w = duty > 0 ? (int)((duty > 100 ? 100 : duty) * FAN_W / 100) : 1;
+        lv_obj_set_width(g_fan_fill[r], w < 1 ? 1 : w);
+    }
 
     g_sys_last_ms = lv_tick_get();
     g_sys_seen    = true;
