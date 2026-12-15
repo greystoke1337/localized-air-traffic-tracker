@@ -28,6 +28,15 @@ void lvgl_switch_to_dashboard(void);
 
 /* Thread-safe setters, callable from the Arduino loop task */
 void lvgl_set_cell(int page, int view, int idx, const char *val, uint32_t rgb);
+typedef struct {
+    const char *callsign, *airline, *category, *type_name, *reg, *route;
+    const char *phase, *squawk, *alt, *vs, *gs, *dist;
+    uint32_t    callsign_rgb, phase_rgb, squawk_rgb, vs_rgb, dist_rgb;
+} lvgl_flight_t;
+
+void lvgl_set_flight(const lvgl_flight_t *f);
+/* Jump to a page and hold it for hold_ms before rotation resumes (ignored when pinned) */
+void lvgl_auto_call(int page, uint32_t hold_ms);
 void lvgl_set_list_row(int row, const char *cols[LIST_COLS], uint32_t rgb);
 void lvgl_set_memo(const char *text, uint32_t rgb);
 

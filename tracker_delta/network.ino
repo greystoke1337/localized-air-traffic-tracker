@@ -125,13 +125,44 @@ static float haversine_km(float lat1, float lon1, float lat2, float lon2) {
     return R * 2.0f * atan2f(sqrtf(a), sqrtf(1.0f - a));
 }
 
-static const char *flightPhase(int alt, float gs, int baro_rate) {
-    if (gs < 30)                        return "GROUND";
-    if (alt < 1500 && baro_rate > 300)  return "TAKING OFF";
-    if (alt < 3000 && baro_rate < -300) return "LANDING";
-    if (baro_rate > 256)                return "CLIMBING";
-    if (baro_rate < -256)               return "DESCENDING";
+/* Same phases as Echo's deriveStatus(), plus GROUND */
+static const char *flightPhase(int alt, float gs, int vs, float dist) {
+    if (gs < 30 || alt <= 0)          return "GROUND";
+    if (dist < 2.0f && alt < 8000)    return "OVERHEAD";
+    if (alt < 3000) {
+        if (vs < -200) return "LANDING";
+        if (vs >  200) return "TAKEOFF";
+        if (vs <  -50) return "APPROACH";
+    }
+    if (vs < -100) return "DESCEND";
+    if (vs >  100) return "CLIMBING";
     return "CRUISING";
+}
+
+static uint32_t phaseColor(const char *phase) {
+    if (strcmp(phase, "OVERHEAD") == 0) return ECAM_MAGENTA;
+    if (strcmp(phase, "GROUND") == 0)   return ECAM_GREY;
+    return ECAM_GREEN;
+}
+
+static const char *airlineName(const char *cs) {
+    if (!cs || !cs[0]) return "";
+    for (int i = 0; i < AIRLINE_COUNT; i++)
+        if (strncmp(cs, AIRLINES[i].prefix, 3) == 0) return AIRLINES[i].name;
+    return "";
+}
+
+static const AircraftType *aircraftType(const char *code) {
+    if (!code || !code[0]) return NULL;
+    for (int i = 0; i < AIRCRAFT_TYPE_COUNT; i++)
+        if (strcmp(AIRCRAFT_TYPES[i].code, code) == 0) return &AIRCRAFT_TYPES[i];
+    return NULL;
+}
+
+static void formatAlt(int alt, char *buf, size_t n) {
+    if (alt <= 0)          strlcpy(buf, "GND", n);
+    else if (alt >= 10000) snprintf(buf, n, "FL%03d", alt / 100);
+    else                   snprintf(buf, n, "%d", alt);
 }
 
 static bool isEmergencySquawk(const char *sq) {
@@ -181,7 +212,7 @@ void fetchNearest(void) {
     static bool s_filter_ready = false;
     if (!s_filter_ready) {
         const char *fields[] = { "flight", "t", "r", "lat", "lon", "alt_baro", "gs",
-                                 "baro_rate", "dep", "arr", "squawk" };
+                                 "baro_rate", "dep", "arr", "route", "squawk" };
         for (const char *f : fields) s_filter_doc["ac"][0][f] = true;
         s_filter_ready = true;
     }
@@ -216,51 +247,93 @@ void fetchNearest(void) {
         trimCallsign(c_call);
         strlcpy(c_type, closest[r]["t"] | "--", sizeof(c_type));
         int alt = closest[r]["alt_baro"] | 0;
-        snprintf(c_alt,  sizeof(c_alt),  "%d", alt);
+        formatAlt(alt, c_alt, sizeof(c_alt));
         snprintf(c_dist, sizeof(c_dist), "%.1f KM", dist[r]);
-        const char *phase = flightPhase(alt, closest[r]["gs"] | 0.0f, closest[r]["baro_rate"] | 0);
+        const char *phase = flightPhase(alt, closest[r]["gs"] | 0.0f, closest[r]["baro_rate"] | 0, dist[r]);
         const char *cols[LIST_COLS] = { c_call, c_type, c_alt, c_dist, phase };
         const char *sq = closest[r]["squawk"] | "";
         lvgl_set_list_row(r, cols, isEmergencySquawk(sq) ? ECAM_RED : ECAM_GREEN);
     }
 
+    static char s_last_overhead[12] = "";
+    lvgl_flight_t fv = {};
+
     if (n == 0) {
-        for (int i = 0; i < GRID_CELLS; i++)
-            lvgl_set_cell(PAGE_TFC, VIEW_MAIN, i, i == 0 ? "NO TRAFFIC" : "--", ECAM_GREY);
+        fv.callsign = "NO TRAFFIC";
+        fv.callsign_rgb = fv.phase_rgb = fv.squawk_rgb = fv.vs_rgb = fv.dist_rgb = ECAM_GREY;
+        fv.route = fv.type_name = fv.reg = fv.phase = fv.alt = fv.gs = fv.dist = "--";
+        fv.category = "TYPE";
+        lvgl_set_flight(&fv);
         const char *none[LIST_COLS] = { "NO TRAFFIC", "", "", "", "" };
         lvgl_set_list_row(0, none, ECAM_GREY);
+        s_last_overhead[0] = '\0';
         logTs("NEAR", "ok none");
         return;
     }
 
     JsonObject best = closest[0];
-    const char *dep = best["dep"] | (const char *)NULL;
-    const char *arr = best["arr"] | (const char *)NULL;
-    int   alt       = best["alt_baro"]  | 0;
-    float gs        = best["gs"]        | 0.0f;
-    int   baro_rate = best["baro_rate"] | 0;
-    const char *sq  = best["squawk"]    | "";
+    const char *dep   = best["dep"]   | (const char *)NULL;
+    const char *arr   = best["arr"]   | (const char *)NULL;
+    const char *route = best["route"] | "";
+    const char *sq    = best["squawk"] | "";
+    int   alt = best["alt_baro"]  | 0;
+    float gs  = best["gs"]        | 0.0f;
+    int   vs  = best["baro_rate"] | 0;
 
-    char s_call[12], s_type[8], s_reg[12], s_route[16], s_alt[10], s_gs[8], s_dist[12];
+    char s_call[12], s_reg[12], s_route[44], s_alt[10], s_vs[20], s_gs[8], s_dist[12], s_sqk[20];
     strlcpy(s_call, best["flight"] | "--", sizeof(s_call));
     trimCallsign(s_call);
-    strlcpy(s_type, best["t"] | "--", sizeof(s_type));
-    strlcpy(s_reg,  best["r"] | "--", sizeof(s_reg));
-    if (dep && arr) snprintf(s_route, sizeof(s_route), "%s-%s", dep, arr);
-    else            strlcpy(s_route, "--", sizeof(s_route));
-    snprintf(s_alt,  sizeof(s_alt),  "%d", alt);
+    strlcpy(s_reg, best["r"] | "--", sizeof(s_reg));
+    if (route[0])        strlcpy(s_route, route, sizeof(s_route));
+    else if (dep && arr) snprintf(s_route, sizeof(s_route), "%s > %s", dep, arr);
+    else                 strlcpy(s_route, "NO ROUTE DATA", sizeof(s_route));
+    for (char *p = s_route; *p; p++) *p = toupper((unsigned char)*p);
+    formatAlt(alt, s_alt, sizeof(s_alt));
+    if (vs >= 50)       snprintf(s_vs, sizeof(s_vs), LV_SYMBOL_UP " %d FPM", vs);
+    else if (vs <= -50) snprintf(s_vs, sizeof(s_vs), LV_SYMBOL_DOWN " %d FPM", -vs);
+    else                strlcpy(s_vs, "LEVEL", sizeof(s_vs));
     snprintf(s_gs,   sizeof(s_gs),   "%.0f", gs);
     snprintf(s_dist, sizeof(s_dist), "%.1f KM", dist[0]);
-    const char *phase = flightPhase(alt, gs, baro_rate);
 
-    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 0, s_call,  isEmergencySquawk(sq) ? ECAM_RED : ECAM_GREEN);
-    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 1, s_type,  ECAM_GREEN);
-    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 2, s_reg,   ECAM_GREEN);
-    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 3, s_route, ECAM_GREEN);
-    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 4, s_alt,   ECAM_GREEN);
-    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 5, s_gs,    ECAM_GREEN);
-    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 6, s_dist,  dist[0] < 2.0f ? ECAM_MAGENTA : ECAM_GREEN);
-    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 7, phase,   strcmp(phase, "GROUND") == 0 ? ECAM_GREY : ECAM_GREEN);
+    bool emerg = isEmergencySquawk(sq);
+    if (!sq[0])                         s_sqk[0] = '\0';
+    else if (strcmp(sq, "7700") == 0)   strlcpy(s_sqk, "MAYDAY 7700", sizeof(s_sqk));
+    else if (strcmp(sq, "7600") == 0)   strlcpy(s_sqk, "NORDO 7600", sizeof(s_sqk));
+    else if (strcmp(sq, "7500") == 0)   strlcpy(s_sqk, "HIJACK 7500", sizeof(s_sqk));
+    else                                snprintf(s_sqk, sizeof(s_sqk), "SQK %s", sq);
+
+    const AircraftType *at = aircraftType(best["t"] | "");
+    const char *phase = flightPhase(alt, gs, vs, dist[0]);
+
+    fv.callsign     = s_call;
+    fv.airline      = emerg ? "EMERGENCY" : airlineName(s_call);
+    fv.category     = at ? at->cat : "TYPE";
+    fv.type_name    = at ? at->name : (best["t"] | "--");
+    fv.reg          = s_reg;
+    fv.route        = s_route;
+    fv.phase        = phase;
+    fv.squawk       = s_sqk;
+    fv.alt          = s_alt;
+    fv.vs           = s_vs;
+    fv.gs           = s_gs;
+    fv.dist         = s_dist;
+    fv.callsign_rgb = emerg ? ECAM_RED : ECAM_GREEN;
+    fv.phase_rgb    = phaseColor(phase);
+    fv.squawk_rgb   = emerg ? ECAM_RED : ECAM_GREEN;
+    fv.vs_rgb       = ECAM_GREEN;
+    fv.dist_rgb     = dist[0] < 2.0f ? ECAM_MAGENTA : ECAM_GREEN;
+    lvgl_set_flight(&fv);
+
+    /* ECAM-style auto page call: a new aircraft overhead or an emergency brings up TFC */
+    bool overhead = strcmp(phase, "OVERHEAD") == 0;
+    if ((overhead || emerg) && strcmp(s_call, s_last_overhead) != 0) {
+        strlcpy(s_last_overhead, s_call, sizeof(s_last_overhead));
+        lvgl_auto_call(PAGE_TFC, AUTO_CALL_HOLD_MS);
+        logTs("NEAR", "auto call %s %s", s_call, phase);
+    } else if (!overhead && !emerg) {
+        s_last_overhead[0] = '\0';
+    }
+
     logTs("NEAR", "ok n=%d call=%s dist=%s phase=%s", n, s_call, s_dist, phase);
 }
 

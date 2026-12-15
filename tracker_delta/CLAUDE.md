@@ -1,6 +1,6 @@
 # Delta — Waveshare ESP32-S3-Touch-LCD-3.49 (640×172 landscape, LVGL v9)
 
-Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`), TFC (nearest aircraft from `/flights`), WX (`/weather`). Swipe to change page, tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned.
+Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`), TFC (nearest aircraft from `/flights`), WX (`/weather`). Swipe to change page, tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned. A new aircraft overhead (< 2 km, < 8,000 ft) or an emergency squawk calls up TFC for 20 s (`AUTO_CALL_HOLD_MS`), unless a page is pinned.
 
 ## Build & Flash
 
@@ -60,7 +60,7 @@ Delta uses **LVGL v9** via `lvgl_port.c` — not TFT_eSPI or LovyanGFX.
 
 - All widget creation and LVGL object handles live in `lvgl_port.c`
 - UI updates go through `lvgl_set_cell()`, `lvgl_set_list_row()` and `lvgl_set_memo()` in `lvgl_port.h`, using the `ECAM_*` colours defined there
-- Pages, views and cell labels are tables at the top of the dashboard section of `lvgl_port.c` (`PAGE_CODE`, `CELL_LABELS`). Each view is a 4×2 grid of cyan label over green value, except TFC's alternate view, a 4-row closest-aircraft list
+- Pages, views and cell labels are tables at the top of the dashboard section of `lvgl_port.c` (`PAGE_CODE`, `CELL_LABELS`). Each view is a 4×2 grid of cyan label over green value, except TFC: its main view is an Echo-style flight card (`build_flight()`, filled by `lvgl_set_flight()`) and its alternate view a 4-row closest-aircraft list
 - Do NOT call LVGL APIs directly from `.ino` files — always go through the port layer
 
 ## Network / JSON Pattern
@@ -106,6 +106,7 @@ All column values initialise to `"--"` until the first successful fetch. On fetc
 |------|---------|
 | `tracker_delta.ino` | `setup()` / `loop()`, refresh timers as static locals |
 | `config.h` | Location, proxy host, all timing constants, `MAX_AC_COUNT` |
+| `lookup_tables.h` | Airline and aircraft type names, copied from Echo (keep in step) |
 | `user_config.h` | GPIO pin assignments, LVGL/display hardware config |
 | `lvgl_port.c` / `lvgl_port.h` | LVGL initialisation, page framework, touch handling, rotation timer, `lvgl_set_*()` API |
 | `network.ino` | `fetchWeather()`, `fetchNearest()`, `fetchServer()`; static JsonDocs; callsign filter; header memo (faults, emergency squawks) |
