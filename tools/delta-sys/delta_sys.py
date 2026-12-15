@@ -1,10 +1,13 @@
-"""Delta SYS companion: sends PC stats to Delta over USB serial, one JSON line per second.
+"""Delta PC Stats: sends this PC's CPU, GPU, RAM, fan and network stats to the Delta
+desk display over USB serial, one JSON line per second, for its SYS page.
 
-Run with pythonw.exe to stay hidden. While ~/.delta-sys-pause exists the serial port is
+Run with pythonw.exe; it shows a tray icon (green = sending to Delta, amber = looking
+for Delta, grey = paused) with Pause and Quit. While ~/.delta-sys-pause exists the serial port is
 released, so build.sh can flash or monitor Delta. Delta's own serial output is kept in
 %LOCALAPPDATA%\\delta-sys\\delta-serial.log.
 """
 import argparse
+import threading
 import json
 import logging
 import logging.handlers
@@ -23,6 +26,14 @@ try:
     import pynvml
 except ImportError:
     pynvml = None
+
+try:
+    from PIL import Image, ImageDraw
+    import pystray
+except ImportError:
+    pystray = None
+
+APP_NAME = "Delta PC Stats"
 
 ESPRESSIF_VID = 0x303A
 PAUSE_FILE = Path.home() / ".delta-sys-pause"
@@ -258,29 +269,48 @@ def find_delta(preferred):
     return None
 
 
-def run(args, serial_log):
+class State:
+    """What the tray icon shows. kind: 'sending', 'searching' or 'paused'."""
+
+    def __init__(self):
+        self.kind, self.detail = "searching", "Looking for Delta"
+        self.stop = threading.Event()
+        self.listeners = []
+
+    def set(self, kind, detail):
+        if (kind, detail) != (self.kind, self.detail):
+            self.kind, self.detail = kind, detail
+            for fn in self.listeners:
+                fn()
+
+
+def run(args, serial_log, state):
     stats = Stats()
     port, buf, paused = None, b"", False
     next_send = time.monotonic()
-    while True:
+    while not state.stop.is_set():
         if PAUSE_FILE.exists():
             if not paused:
                 log.info("pause file found, releasing serial port")
                 paused = True
+                state.set("paused", "Paused, COM port released")
             if port:
                 port.close()
                 port = None
-            time.sleep(0.5)
+            state.stop.wait(0.5)
             continue
         if paused:
             log.info("pause file gone, resuming")
             paused = False
-            time.sleep(2)
+            state.set("searching", "Looking for Delta")
+            state.stop.wait(2)
         if port is None:
             port = find_delta(args.port)
             if port is None:
-                time.sleep(5)
+                state.set("searching", "Delta not found, retrying")
+                state.stop.wait(5)
                 continue
+            state.set("sending", f"Sending stats to Delta on {port.port}")
             buf = b""
         try:
             buf += port.read(4096)
@@ -304,9 +334,61 @@ def run(args, serial_log):
             except Exception:
                 pass
             port = None
-            time.sleep(3)
+            state.set("searching", "Lost Delta, reconnecting")
+            state.stop.wait(3)
             continue
         time.sleep(0.05)
+    if port:
+        port.close()
+
+
+ICON_COLORS = {"sending": (0, 224, 96), "searching": (255, 160, 0), "paused": (112, 112, 112)}
+
+
+def make_icon(kind, size=64):
+    """ECAM-style delta: a coloured triangle on a black rounded square."""
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((0, 0, size - 1, size - 1), radius=size // 6, fill=(10, 10, 10, 255))
+    m = size // 6
+    w = max(2, size // 12)
+    d.polygon([(size // 2, m), (size - m, size - m), (m, size - m)], outline=ICON_COLORS[kind], width=w)
+    return img
+
+
+def run_tray(args, serial_log, state):
+    def toggle_pause(icon, item):
+        if PAUSE_FILE.exists():
+            PAUSE_FILE.unlink(missing_ok=True)
+        else:
+            PAUSE_FILE.touch()
+
+    def open_logs(icon, item):
+        os.startfile(DATA_DIR)
+
+    def quit_app(icon, item):
+        state.stop.set()
+        icon.stop()
+
+    menu = pystray.Menu(
+        pystray.MenuItem(lambda item: state.detail, None, enabled=False),
+        pystray.MenuItem("Pause (frees Delta's USB port)", toggle_pause, checked=lambda item: PAUSE_FILE.exists()),
+        pystray.MenuItem("Open logs folder", open_logs),
+        pystray.MenuItem("Quit", quit_app),
+    )
+    icon = pystray.Icon("delta-pc-stats", make_icon(state.kind), APP_NAME, menu)
+
+    def refresh():
+        icon.icon = make_icon(state.kind)
+        icon.title = f"{APP_NAME}: {state.detail}"
+        icon.update_menu()
+
+    state.listeners.append(refresh)
+    worker = threading.Thread(target=run, args=(args, serial_log, state), daemon=True)
+    worker.start()
+    icon.run(setup=lambda i: (setattr(i, "visible", True), refresh()))
+    state.stop.set()
+    worker.join(timeout=5)
 
 
 def main():
@@ -315,7 +397,12 @@ def main():
     ap.add_argument("--interval", type=float, default=1.0, help="seconds between updates")
     ap.add_argument("--verbose", action="store_true", help="log every message sent")
     ap.add_argument("--once", action="store_true", help="print one stats message and exit")
+    ap.add_argument("--no-tray", action="store_true", help="run without the tray icon")
+    ap.add_argument("--write-icon", metavar="PATH", help="write the app icon as .ico and exit")
     args = ap.parse_args()
+    if args.write_icon:
+        make_icon("sending", 256).save(args.write_icon, sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
+        return
     serial_log = setup_logging()
     if args.once:
         s = Stats()
@@ -323,8 +410,14 @@ def main():
         print(json.dumps(s.collect()))
         return
     _lock = single_instance()
-    log.info("delta-sys started")
-    run(args, serial_log)
+    log.info("%s started", APP_NAME)
+    state = State()
+    if pystray and not args.no_tray:
+        run_tray(args, serial_log, state)
+    else:
+        if not args.no_tray:
+            log.info("pystray/Pillow not installed, running without a tray icon")
+        run(args, serial_log, state)
 
 
 if __name__ == "__main__":
