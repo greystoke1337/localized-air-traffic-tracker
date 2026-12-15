@@ -13,7 +13,7 @@ void logTs(const char *tag, const char *fmt, ...) {
 
 static void cmdHelp() {
   Serial.println("{\"cmd\":\"help\",\"commands\":[\"help\",\"heap\",\"state\",\"wifi\","
-                 "\"config\",\"diag\",\"fetch\",\"page <n>\",\"pin\",\"touch\",\"snd\",\"cal <db>\",\"restart\"]}");
+                 "\"config\",\"diag\",\"fetch\",\"page <n>\",\"pin\",\"touch\",\"snd\",\"cal <db>\",\"sys\",\"restart\"]}");
 }
 
 static void cmdHeap() {
@@ -95,6 +95,10 @@ static void cmdSnd() {
   Serial.printf("{\"cmd\":\"snd\",\"db\":%.1f,\"offset\":%.1f}\n", audioLevelDb(), audioSplOffset());
 }
 
+static void cmdSys() {
+  Serial.printf("{\"cmd\":\"sys\",\"lines\":%u,\"age_ms\":%u}\n", pcStatsCount(), pcStatsAgeMs());
+}
+
 static void cmdCal(const String &input) {
   float actual = input.substring(4).toFloat();
   if (actual < 20 || actual > 120) {
@@ -106,8 +110,8 @@ static void cmdCal(const String &input) {
 }
 
 void checkSerialCmd() {
-  if (!Serial.available()) return;
-  String input = Serial.readStringUntil('\n');
+  String input;
+  if (!takeSerialCmd(input)) return;
   input.trim();
   input.toLowerCase();
   if (input.length() == 0) return;
@@ -125,6 +129,7 @@ void checkSerialCmd() {
   else if (input == "pin")     cmdPin();
   else if (input == "touch")   cmdTouch();
   else if (input == "snd")     cmdSnd();
+  else if (input == "sys")     cmdSys();
   else if (input.startsWith("cal ")) cmdCal(input);
   else if (input == "restart") {
     Serial.println("{\"cmd\":\"restart\",\"ok\":true}");

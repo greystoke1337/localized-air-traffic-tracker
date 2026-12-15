@@ -16,7 +16,7 @@ extern "C" {
 #define ECAM_MAGENTA  0xFF50FF
 #define ECAM_GREY     0x707070
 
-enum { PAGE_SRV, PAGE_TFC, PAGE_WX, PAGE_CAB, PAGE_VIS, PAGE_COUNT };
+enum { PAGE_SRV, PAGE_TFC, PAGE_WX, PAGE_SYS, PAGE_CAB, PAGE_VIS, PAGE_COUNT };
 enum { VIEW_MAIN, VIEW_ALT, VIEW_COUNT };
 
 #define GRID_CELLS 8   /* 4 columns x 2 rows */
@@ -26,6 +26,7 @@ enum { VIEW_MAIN, VIEW_ALT, VIEW_COUNT };
 #define SOUND_TREND  60   /* 10 s averages, last 10 minutes */
 #define SPEC_BARS    32   /* visualizer spectrum bands */
 #define WAVE_BARS    80   /* visualizer level history */
+#define SYS_CORES    32   /* max CPU threads drawn on SYS alt view */
 
 void lvgl_port_init(void);
 void lvgl_switch_to_dashboard(void);
@@ -50,6 +51,18 @@ void lvgl_set_sound_trend(const float vals[SOUND_TREND]);
 void lvgl_set_spectrum(const float bars[SPEC_BARS], const float peaks[SPEC_BARS]);
 void lvgl_set_wave(const float env[WAVE_BARS]);
 int  lvgl_current_view(void);
+
+/* PC stats from the companion app. A negative value means not available. */
+typedef struct {
+    float cpu, cpu_temp, cpu_ghz;
+    float gpu, gpu_temp, gpu_watts, vram_used_gb, vram_total_gb;
+    float ram, ram_used_gb, ram_total_gb;
+    float disk, net_down_mbps, net_up_mbps;
+    float uptime_h;
+    int   cores;
+    float core[SYS_CORES];
+} lvgl_sys_t;
+void lvgl_set_sys(const lvgl_sys_t *s);
 void lvgl_set_list_row(int row, const char *cols[LIST_COLS], uint32_t rgb);
 void lvgl_set_memo(const char *text, uint32_t rgb);
 

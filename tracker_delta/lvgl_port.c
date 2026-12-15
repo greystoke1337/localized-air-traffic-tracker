@@ -314,17 +314,19 @@ static void create_boot_screen(void)
 #define BODY_H         (SCR_H - HDR_H - FTR_H)
 #define CELL_W         (SCR_W / 4)
 #define CELL_H         (BODY_H / 2)
-#define TAB_W          100
+#define TAB_W          84
+#define SYS_STALE_MS   5000
 #define ROTATE_MS      15000
 #define TOUCH_IDLE_MS  60000
 #define SWIPE_PX       60
 #define TAP_PX         20
 #define PIN_PRESS_MS   800
 
-static const char *PAGE_CODE[PAGE_COUNT] = { "SRV", "TFC", "WX", "CAB", "VIS" };
-static const char *PAGE_NAME[PAGE_COUNT] = { "SERVER", "TRAFFIC", "WEATHER", "ROOM SOUND", "VISUALIZER" };
+static const char *PAGE_CODE[PAGE_COUNT] = { "SRV", "TFC", "WX", "SYS", "CAB", "VIS" };
+static const char *PAGE_NAME[PAGE_COUNT] = { "SERVER", "TRAFFIC", "WEATHER", "PC SYSTEMS", "ROOM SOUND", "VISUALIZER" };
 static const char *VIEW_NAME[PAGE_COUNT][VIEW_COUNT] = {
-    { "", "TREND" }, { "", "CLOSEST" }, { "", "DETAIL" }, { "", "LAST 10 MIN" }, { "", "LEVEL" },
+    { "", "TREND" }, { "", "CLOSEST" }, { "", "DETAIL" }, { "", "CPU THREADS" },
+    { "", "LAST 10 MIN" }, { "", "LEVEL" },
 };
 
 /* NULL label = no cell. TFC alt view is the closest-aircraft list instead of a grid. */
@@ -340,6 +342,10 @@ static const char *CELL_LABELS[PAGE_COUNT][VIEW_COUNT][GRID_CELLS] = {
     [PAGE_WX] = {
         { "TEMP", "FEELS LIKE", "CONDITIONS", "WIND KM/H", "HUMIDITY", "UV", "SUNRISE", "SUNSET" },
         { "VISIBILITY", "RAIN", "WIND DIR", "UPDATED" },
+    },
+    [PAGE_SYS] = {
+        { "CPU LOAD", "GPU LOAD", "RAM", "NET DOWN", "CPU TEMP", "GPU TEMP", "VRAM", "NET UP" },
+        { NULL },   /* per-thread bars, see build_sys_alt() */
     },
 };
 
@@ -416,7 +422,13 @@ static lv_obj_t *mk_bargraph(lv_obj_t *parent, bargraph_t *g, int x, int y, int 
     return o;
 }
 
-static bargraph_t g_srv_bg, g_snd_bg, g_spec_bg, g_wave_bg;
+static bargraph_t g_srv_bg, g_snd_bg, g_spec_bg, g_wave_bg, g_sys_bg;
+static lv_obj_t  *g_sys_graph = NULL;
+static lv_obj_t  *g_sys_fill[3];          /* CPU, GPU, RAM load bars */
+static lv_obj_t  *g_sys_nodata[VIEW_COUNT];
+static lv_obj_t  *g_sys_cores_lbl = NULL;
+static uint32_t   g_sys_last_ms = 0;
+static bool       g_sys_seen    = false;
 static lv_obj_t  *g_srv_graph = NULL, *g_snd_graph = NULL, *g_spec_graph = NULL, *g_wave_graph = NULL;
 static lv_obj_t *g_trend_peak = NULL;
 static uint32_t  g_hold_until_ms = 0;
@@ -543,6 +555,57 @@ static void build_trend(lv_obj_t *view)
         lv_obj_set_pos(val, SCR_W - 100, y);
         g_cell_val[PAGE_SRV][VIEW_ALT][r] = val;
     }
+}
+
+/* ── SYS page (PC stats from the companion app) ─────────────────────────── */
+#define SYS_BAR_W   (CELL_W - 20)
+#define SYS_GRAPH_W 430
+
+static void build_sys_bars(lv_obj_t *view)
+{
+    for (int i = 0; i < 3; i++) {
+        int x = i * CELL_W + 10;
+        mk_box(view, x, 54, SYS_BAR_W, 5, 0x303030);
+        g_sys_fill[i] = mk_box(view, x, 54, 1, 5, ECAM_GREEN);
+    }
+}
+
+static void build_sys_alt(lv_obj_t *view)
+{
+    const lv_font_t *f12 = &lv_font_montserrat_12;
+    g_sys_cores_lbl = mk_label(view, "LOAD PER CPU THREAD", f12, ECAM_CYAN, TREND_X, 4);
+    mk_box(view, TREND_X, TREND_BASE, SYS_GRAPH_W, 1, 0x404040);
+    g_sys_graph = mk_bargraph(view, &g_sys_bg, TREND_X, TREND_BASE - TREND_MAX_H, SYS_GRAPH_W, TREND_MAX_H,
+                              SYS_CORES, 10, 13, false, false, ECAM_GREEN);
+    g_sys_bg.n = 0;
+
+    static const char *side_lbl[4] = { "CPU CLOCK", "GPU POWER", "DISK C:", "PC UPTIME" };
+    mk_box(view, 448, 6, 1, BODY_H - 12, 0x303030);
+    for (int r = 0; r < 4; r++) {
+        int y = 4 + r * 32;
+        mk_label(view, side_lbl[r], f12, ECAM_CYAN, 458, y + 6);
+        lv_obj_t *val = mk_label(view, "--", &lv_font_montserrat_20, ECAM_GREEN, 0, y);
+        lv_obj_set_width(val, 100);
+        lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_pos(val, SCR_W - 110, y);
+        g_cell_val[PAGE_SYS][VIEW_ALT][r] = val;
+    }
+}
+
+/* Drawn last so it covers the view until the PC app sends data */
+static lv_obj_t *build_sys_nodata(lv_obj_t *view)
+{
+    lv_obj_t *o = mk_box(view, 0, 0, SCR_W, BODY_H, 0x000000);
+    lv_obj_t *l = mk_label(o, "NO DATA", &lv_font_montserrat_20, ECAM_AMBER, 0, 0);
+    lv_obj_align(l, LV_ALIGN_CENTER, 0, -12);
+    l = mk_label(o, "START DELTA SYS ON THE PC", &lv_font_montserrat_12, ECAM_CYAN, 0, 0);
+    lv_obj_align(l, LV_ALIGN_CENTER, 0, 14);
+    return o;
+}
+
+static bool sys_stale(void)
+{
+    return !g_sys_seen || lv_tick_elaps(g_sys_last_ms) > SYS_STALE_MS;
 }
 
 /* ── Sound pages ─────────────────────────────────────────────────────────── */
@@ -730,14 +793,24 @@ static void ui_timer_cb(lv_timer_t *t)
         strcpy(clk, "--:--");
     lv_label_set_text(g_clock, clk);
 
+    bool stale = sys_stale();
+    for (int v = 0; v < VIEW_COUNT; v++) {
+        if (!g_sys_nodata[v]) continue;
+        if (stale) lv_obj_clear_flag(g_sys_nodata[v], LV_OBJ_FLAG_HIDDEN);
+        else       lv_obj_add_flag(g_sys_nodata[v], LV_OBJ_FLAG_HIDDEN);
+    }
+
     if (g_pinned) return;
     if (g_touched && lv_tick_elaps(g_last_touch_ms) < TOUCH_IDLE_MS) return;
     if (g_holding) {
         if ((int32_t)(lv_tick_get() - g_hold_until_ms) < 0) return;
         g_holding = false;
     }
-    if (lv_tick_elaps(g_last_switch_ms) >= ROTATE_MS)
-        show_page_locked((g_page + 1) % PAGE_COUNT, VIEW_MAIN);
+    if (lv_tick_elaps(g_last_switch_ms) >= ROTATE_MS) {
+        int next = (g_page + 1) % PAGE_COUNT;
+        if (next == PAGE_SYS && stale) next = (next + 1) % PAGE_COUNT;
+        show_page_locked(next, VIEW_MAIN);
+    }
 }
 
 static void build_dashboard(lv_obj_t *scr)
@@ -766,7 +839,8 @@ static void build_dashboard(lv_obj_t *scr)
             bool is_flight = (p == PAGE_TFC && v == VIEW_MAIN);
             bool is_trend  = (p == PAGE_SRV && v == VIEW_ALT);
             bool is_sound  = (p == PAGE_CAB || p == PAGE_VIS);
-            if (!is_list && !is_flight && !is_trend && !is_sound && !CELL_LABELS[p][v][0]) {
+            bool is_sys    = (p == PAGE_SYS);
+            if (!is_list && !is_flight && !is_trend && !is_sound && !is_sys && !CELL_LABELS[p][v][0]) {
                 g_view[p][v] = NULL;
                 continue;
             }
@@ -777,7 +851,12 @@ static void build_dashboard(lv_obj_t *scr)
             else if (is_trend)  build_trend(view);
             else if (p == PAGE_CAB) { if (v == VIEW_MAIN) build_sound(view); else build_sound_trend(view); }
             else if (p == PAGE_VIS) { if (v == VIEW_MAIN) build_spectrum(view); else build_wave(view); }
+            else if (p == PAGE_SYS && v == VIEW_ALT) build_sys_alt(view);
             else         build_grid(view, p, v);
+            if (p == PAGE_SYS) {
+                if (v == VIEW_MAIN) build_sys_bars(view);
+                g_sys_nodata[v] = build_sys_nodata(view);
+            }
             g_view[p][v] = view;
         }
     }
@@ -922,6 +1001,87 @@ void lvgl_set_wave(const float env[WAVE_BARS])
 }
 
 int lvgl_current_view(void) { return g_view_idx; }
+
+static uint32_t level_color(float v, float caution, float warning)
+{
+    return v >= warning ? ECAM_RED : v >= caution ? ECAM_AMBER : ECAM_GREEN;
+}
+
+static void sys_text(lv_obj_t *lbl, float v, const char *fmt, uint32_t rgb)
+{
+    if (!lbl) return;
+    char buf[24];
+    if (v < 0) { lv_label_set_text(lbl, "--"); rgb = ECAM_GREY; }
+    else       { snprintf(buf, sizeof(buf), fmt, v); lv_label_set_text(lbl, buf); }
+    lv_obj_set_style_text_color(lbl, lv_color_hex(rgb), 0);
+}
+
+static void sys_bar(lv_obj_t *fill, float pct, uint32_t rgb)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    int w = (int)(pct * SYS_BAR_W / 100);
+    lv_obj_set_width(fill, w < 1 ? 1 : w);
+    lv_obj_set_style_bg_color(fill, lv_color_hex(rgb), 0);
+}
+
+void lvgl_set_sys(const lvgl_sys_t *s)
+{
+    if (!s || !g_sys_graph) return;
+    if (!example_lvgl_lock(200)) return;
+    lv_obj_t **m = g_cell_val[PAGE_SYS][VIEW_MAIN];
+    lv_obj_t **a = g_cell_val[PAGE_SYS][VIEW_ALT];
+    char buf[32];
+
+    uint32_t c_cpu = level_color(s->cpu, 85, 95);
+    uint32_t c_gpu = level_color(s->gpu, 85, 95);
+    uint32_t c_ram = level_color(s->ram, 85, 95);
+    sys_text(m[0], s->cpu, "%.0f %%", c_cpu);
+    sys_text(m[1], s->gpu, "%.0f %%", c_gpu);
+    sys_text(m[2], s->ram, "%.0f %%", c_ram);
+    sys_bar(g_sys_fill[0], s->cpu, c_cpu);
+    sys_bar(g_sys_fill[1], s->gpu, c_gpu);
+    sys_bar(g_sys_fill[2], s->ram, c_ram);
+    if (s->ram >= 0 && s->ram_used_gb >= 0 && s->ram_total_gb > 0) {
+        snprintf(buf, sizeof(buf), "%.1f/%.0f GB", s->ram_used_gb, s->ram_total_gb);
+        lv_label_set_text(m[2], buf);
+    }
+    sys_text(m[3], s->net_down_mbps, s->net_down_mbps < 100 ? "%.1f Mb/s" : "%.0f Mb/s", ECAM_GREEN);
+    sys_text(m[4], s->cpu_temp, "%.0f \xC2\xB0" "C", level_color(s->cpu_temp, 85, 95));
+    sys_text(m[5], s->gpu_temp, "%.0f \xC2\xB0" "C", level_color(s->gpu_temp, 80, 90));
+    if (s->vram_used_gb >= 0 && s->vram_total_gb > 0) {
+        snprintf(buf, sizeof(buf), "%.1f/%.0f GB", s->vram_used_gb, s->vram_total_gb);
+        lv_label_set_text(m[6], buf);
+        lv_obj_set_style_text_color(m[6], lv_color_hex(
+            level_color(s->vram_used_gb * 100 / s->vram_total_gb, 90, 98)), 0);
+    } else {
+        sys_text(m[6], -1, "", 0);
+    }
+    sys_text(m[7], s->net_up_mbps, s->net_up_mbps < 100 ? "%.1f Mb/s" : "%.0f Mb/s", ECAM_GREEN);
+
+    sys_text(a[0], s->cpu_ghz, "%.2f GHz", ECAM_GREEN);
+    sys_text(a[1], s->gpu_watts, "%.0f W", ECAM_GREEN);
+    sys_text(a[2], s->disk, "%.0f %%", level_color(s->disk, 90, 97));
+    if (s->uptime_h >= 48) sys_text(a[3], s->uptime_h / 24, "%.0f d", ECAM_GREEN);
+    else                   sys_text(a[3], s->uptime_h, "%.1f h", ECAM_GREEN);
+
+    int n = s->cores < 0 ? 0 : (s->cores > SYS_CORES ? SYS_CORES : s->cores);
+    g_sys_bg.n = n;
+    for (int i = 0; i < n; i++) {
+        float v = s->core[i] < 0 ? 0 : (s->core[i] > 100 ? 100 : s->core[i]);
+        g_sys_bg.h[i] = (int16_t)(v * TREND_MAX_H / 100);
+        g_sys_bg.color[i] = level_color(v, 85, 95);
+    }
+    snprintf(buf, sizeof(buf), "LOAD PER CPU THREAD (%d)", n);
+    lv_label_set_text(g_sys_cores_lbl, buf);
+    lv_obj_invalidate(g_sys_graph);
+
+    g_sys_last_ms = lv_tick_get();
+    g_sys_seen    = true;
+    for (int v = 0; v < VIEW_COUNT; v++)
+        if (g_sys_nodata[v]) lv_obj_add_flag(g_sys_nodata[v], LV_OBJ_FLAG_HIDDEN);
+    example_lvgl_unlock();
+}
 
 void lvgl_auto_call(int page, uint32_t hold_ms)
 {
