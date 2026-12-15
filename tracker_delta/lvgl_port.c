@@ -12,6 +12,9 @@
 #include "esp_lcd_panel_io.h"
 #include "src/axs15231b/esp_lcd_axs15231b.h"
 #include "i2c_bsp.h"
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
 
 static const char *TAG = "lvgl_port";
 static SemaphoreHandle_t lvgl_mux = NULL;
@@ -19,50 +22,9 @@ static SemaphoreHandle_t lvgl_mux = NULL;
 /* ── Boot status string — written by .ino WiFi code, read by LVGL timer ───── */
 extern char boot_status[64];
 
-/* ── Screen handles ──────────────────────────────────────────────────────────  */
 static lv_obj_t *g_boot_scr        = NULL;
 static lv_obj_t *g_dash_scr        = NULL;
 static lv_obj_t *g_boot_status_lbl = NULL;
-static lv_obj_t *g_wx_span         = NULL;
-static lv_span_t *g_wx_spans[9];
-
-/* ── Live-update handles for RECEIVER column value labels ────────────────────  */
-#define RECV_ROWS 5
-static lv_obj_t *g_recv_val[RECV_ROWS];   /* [0]=MSGS/MIN [1]=SIGNAL [2]=NOISE [3]=STRONG [4]=TRACKS */
-
-/* ── Live-update handles for SERVER column value labels ──────────────────────  */
-#define SERV_ROWS 6
-static lv_obj_t *g_serv_val[SERV_ROWS];   /* [0]=STATUS [1]=UP [2]=REQS [3]=CACHE [4]=ROUTES [5]=CLIENTS */
-
-/* ── Live-update handles for NEAREST column value labels ─────────────────────  */
-#define NEAR_ROWS 6
-static lv_obj_t *g_near_val[NEAR_ROWS];   /* [0]=CALL [1]=TYPE [2]=REG [3]=ROUTE [4]=DIST [5]=PHASE */
-
-/* ── Placeholder data (replaced with live data once network is wired) ──────── */
-static const char *adsb_fields[][2] = {
-    {"MSGS/MIN", "--"},          /* last1min.messages_valid       */
-    {"SIGNAL",   "--"},          /* last1min.local.signal         */
-    {"NOISE",    "--"},          /* last1min.local.noise          */
-    {"STRONG",   "--"},          /* last1min.local.strong_signals */
-    {"TRACKS",   "--"},          /* last1min.tracks.all           */
-};
-static const char *server_fields[][2] = {
-    {"STATUS", "--"},            /* reachable = OK               */
-    {"UP",     "--"},            /* stats.uptime                 */
-    {"REQS",   "--"},            /* stats.totalRequests          */
-    {"CACHE",  "--"},            /* stats.cacheHitRate           */
-    {"ROUTES", "--"},            /* stats.knownRoutes            */
-    {"CLIENTS","--"},            /* stats.uniqueClients          */
-};
-static const char *nearest_fields[][2] = {
-    {"CALL",   "--"},            /* ac.flight                    */
-    {"TYPE",   "--"},            /* ac.t                         */
-    {"REG",    "--"},            /* ac.r                         */
-    {"ROUTE",  "--"},            /* enriched route               */
-    {"DIST",   "--"},            /* haversine                    */
-    {"PHASE",  "--"},            /* derived                      */
-};
-static const char *weather_text = "--";
 
 static uint16_t *trans_buf_1 = NULL;
 uint8_t *lvgl_dest = NULL;
@@ -343,156 +305,275 @@ static void create_boot_screen(void)
     lv_scr_load(g_boot_scr);
 }
 
-/* ── Weather color scales ────────────────────────────────────────────────────  */
-static lv_color_t wx_temp_color(float t) {
-    if (t <= 0)  return lv_color_make(  0, 150, 255);
-    if (t <= 15) return lv_color_make(  0, 210,  80);
-    if (t <= 25) return lv_color_make(255, 220,   0);
-    return            lv_color_make(255,  60,   0);
-}
-static lv_color_t wx_wind_color(float w) {
-    if (w < 15) return lv_color_make(200, 200, 200);
-    if (w < 30) return lv_color_make(255, 220,   0);
-    if (w < 60) return lv_color_make(255, 140,   0);
-    return           lv_color_make(255,  60,   0);
-}
-static lv_color_t wx_hum_color(int h) {
-    if (h < 40) return lv_color_make(200, 200, 200);
-    if (h < 70) return lv_color_make(  0, 200, 255);
-    return           lv_color_make( 80, 100, 255);
-}
-static lv_color_t wx_uv_color(float u) {
-    if (u < 3)  return lv_color_make(  0, 210,  80);
-    if (u < 6)  return lv_color_make(255, 220,   0);
-    if (u < 8)  return lv_color_make(255, 140,   0);
-    return           lv_color_make(255,  60,   0);
+/* ── ECAM dashboard: header, paged body, footer tabs ─────────────────────────  */
+#define SCR_W          640
+#define SCR_H          172
+#define HDR_H          20
+#define FTR_H          22
+#define BODY_H         (SCR_H - HDR_H - FTR_H)
+#define CELL_W         (SCR_W / 4)
+#define CELL_H         (BODY_H / 2)
+#define TAB_W          100
+#define ROTATE_MS      15000
+#define TOUCH_IDLE_MS  60000
+#define SWIPE_PX       60
+#define TAP_PX         20
+#define PIN_PRESS_MS   800
+
+static const char *PAGE_CODE[PAGE_COUNT] = { "SRV", "TFC", "WX" };
+static const char *PAGE_NAME[PAGE_COUNT] = { "SERVER", "TRAFFIC", "WEATHER" };
+static const char *VIEW_NAME[PAGE_COUNT][VIEW_COUNT] = {
+    { "", "DETAIL" }, { "", "CLOSEST" }, { "", "DETAIL" },
+};
+
+/* NULL label = no cell. TFC alt view is the closest-aircraft list instead of a grid. */
+static const char *CELL_LABELS[PAGE_COUNT][VIEW_COUNT][GRID_CELLS] = {
+    [PAGE_SRV] = {
+        { "STATUS", "UPTIME", "REQUESTS", "CACHE HIT", "ERRORS 1H", "VISITORS", "ROUTES", "CLIENTS" },
+        { "NEW ROUTES", "CACHE ENTRIES", "ROUTE CACHE", "AIRPORT CACHE",
+          "UPSTREAM", "ROUTE LOOKUPS", "IN FLIGHT", "ERRORS TOTAL" },
+    },
+    [PAGE_TFC] = {
+        { "CALLSIGN", "TYPE", "REG", "ROUTE", "ALT FT", "GS KT", "DIST", "PHASE" },
+        { NULL },
+    },
+    [PAGE_WX] = {
+        { "TEMP", "FEELS LIKE", "CONDITIONS", "WIND KM/H", "HUMIDITY", "UV", "SUNRISE", "SUNSET" },
+        { "VISIBILITY", "RAIN", "WIND DIR", "UPDATED" },
+    },
+};
+
+static const char *LIST_HDR[LIST_COLS] = { "CALLSIGN", "TYPE", "ALT FT", "DIST", "PHASE" };
+static const int   LIST_X[LIST_COLS]   = { 10, 150, 260, 390, 500 };
+
+static lv_obj_t *g_view[PAGE_COUNT][VIEW_COUNT];
+static lv_obj_t *g_cell_val[PAGE_COUNT][VIEW_COUNT][GRID_CELLS];
+static lv_obj_t *g_list[LIST_ROWS][LIST_COLS];
+static lv_obj_t *g_title  = NULL;
+static lv_obj_t *g_memo   = NULL;
+static lv_obj_t *g_clock  = NULL;
+static lv_obj_t *g_mode   = NULL;
+static lv_obj_t *g_tab[PAGE_COUNT];
+static lv_obj_t *g_tab_lbl[PAGE_COUNT];
+
+static int      g_page           = PAGE_SRV;
+static int      g_view_idx       = VIEW_MAIN;
+static bool     g_pinned         = false;
+static bool     g_touched        = false;
+static uint32_t g_last_touch_ms  = 0;
+static uint32_t g_last_switch_ms = 0;
+static lv_point_t g_press_pt;
+static lv_point_t g_touch_pt;
+static uint32_t g_press_ms       = 0;
+
+static lv_obj_t *mk_box(lv_obj_t *parent, int x, int y, int w, int h, uint32_t rgb)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_style_bg_color(o, lv_color_hex(rgb), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(o, 0, 0);
+    lv_obj_set_style_radius(o, 0, 0);
+    lv_obj_set_style_pad_all(o, 0, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    return o;
 }
 
-/* ── Dashboard ───────────────────────────────────────────────────────────────  */
+static lv_obj_t *mk_label(lv_obj_t *parent, const char *txt, const lv_font_t *font,
+                          uint32_t rgb, int x, int y)
+{
+    lv_obj_t *l = lv_label_create(parent);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(rgb), 0);
+    lv_obj_set_pos(l, x, y);
+    return l;
+}
+
+static void build_grid(lv_obj_t *view, int page, int vi)
+{
+    for (int i = 0; i < GRID_CELLS; i++) {
+        const char *lbl = CELL_LABELS[page][vi][i];
+        if (!lbl) continue;
+        int x = (i % 4) * CELL_W;
+        int y = (i / 4) * CELL_H;
+        mk_label(view, lbl, &lv_font_montserrat_12, ECAM_CYAN, x + 10, y + 8);
+        lv_obj_t *val = mk_label(view, "--", &lv_font_montserrat_20, ECAM_GREEN, x + 10, y + 28);
+        lv_obj_set_width(val, CELL_W - 14);
+        g_cell_val[page][vi][i] = val;
+    }
+    for (int c = 1; c < 4; c++)
+        mk_box(view, c * CELL_W, 6, 1, BODY_H - 12, 0x303030);
+    mk_box(view, 6, CELL_H, SCR_W - 12, 1, 0x303030);
+}
+
+static void build_list(lv_obj_t *view)
+{
+    for (int c = 0; c < LIST_COLS; c++)
+        mk_label(view, LIST_HDR[c], &lv_font_montserrat_12, ECAM_CYAN, LIST_X[c], 4);
+    mk_box(view, 6, 20, SCR_W - 12, 1, 0x303030);
+    for (int r = 0; r < LIST_ROWS; r++)
+        for (int c = 0; c < LIST_COLS; c++)
+            g_list[r][c] = mk_label(view, r == 0 && c == 0 ? "--" : "",
+                                    &lv_font_montserrat_20, ECAM_GREEN, LIST_X[c], 24 + r * 26);
+}
+
+static void refresh_chrome(void)
+{
+    char title[48];
+    if (g_view_idx == VIEW_ALT)
+        snprintf(title, sizeof(title), "%s  %s / %s", PAGE_CODE[g_page], PAGE_NAME[g_page],
+                 VIEW_NAME[g_page][VIEW_ALT]);
+    else
+        snprintf(title, sizeof(title), "%s  %s", PAGE_CODE[g_page], PAGE_NAME[g_page]);
+    lv_label_set_text(g_title, title);
+
+    for (int p = 0; p < PAGE_COUNT; p++) {
+        bool on = (p == g_page);
+        lv_obj_set_style_border_width(g_tab[p], on ? 1 : 0, 0);
+        lv_obj_set_style_text_color(g_tab_lbl[p], lv_color_hex(on ? ECAM_WHITE : ECAM_CYAN), 0);
+    }
+
+    lv_label_set_text(g_mode, g_pinned ? "PIN" : "AUTO");
+    lv_obj_set_style_text_color(g_mode, lv_color_hex(g_pinned ? ECAM_WHITE : ECAM_GREEN), 0);
+    lv_obj_set_style_border_width(g_mode, g_pinned ? 1 : 0, 0);
+}
+
+/* Caller must hold the LVGL lock */
+static void show_page_locked(int page, int view)
+{
+    if (page < 0 || page >= PAGE_COUNT) return;
+    if (view < 0 || view >= VIEW_COUNT || !g_view[page][view]) view = VIEW_MAIN;
+    for (int p = 0; p < PAGE_COUNT; p++)
+        for (int v = 0; v < VIEW_COUNT; v++)
+            if (g_view[p][v]) lv_obj_add_flag(g_view[p][v], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(g_view[page][view], LV_OBJ_FLAG_HIDDEN);
+    g_page           = page;
+    g_view_idx       = view;
+    g_last_switch_ms = lv_tick_get();
+    refresh_chrome();
+}
+
+static void note_touch(void)
+{
+    g_touched       = true;
+    g_last_touch_ms = lv_tick_get();
+}
+
+static void body_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t *indev = lv_indev_active();
+    lv_point_t p = g_press_pt;
+    if (indev) lv_indev_get_point(indev, &p);
+    g_touch_pt = p;
+
+    if (code == LV_EVENT_PRESSED) {
+        note_touch();
+        g_press_pt = p;
+        g_press_ms = lv_tick_get();
+        return;
+    }
+    if (code != LV_EVENT_RELEASED && code != LV_EVENT_PRESS_LOST) return;
+
+    note_touch();
+    int dx = p.x - g_press_pt.x;
+    int dy = p.y - g_press_pt.y;
+    uint32_t held = lv_tick_elaps(g_press_ms);
+
+    if (dx <= -SWIPE_PX)      show_page_locked((g_page + 1) % PAGE_COUNT, VIEW_MAIN);
+    else if (dx >= SWIPE_PX)  show_page_locked((g_page + PAGE_COUNT - 1) % PAGE_COUNT, VIEW_MAIN);
+    else if (LV_ABS(dx) < TAP_PX && LV_ABS(dy) < TAP_PX) {
+        if (held >= PIN_PRESS_MS) {
+            g_pinned = !g_pinned;
+            refresh_chrome();
+        } else {
+            show_page_locked(g_page, g_view_idx == VIEW_MAIN ? VIEW_ALT : VIEW_MAIN);
+        }
+    }
+}
+
+static void tab_event_cb(lv_event_t *e)
+{
+    note_touch();
+    int page = (int)(intptr_t)lv_event_get_user_data(e);
+    show_page_locked(page, VIEW_MAIN);
+}
+
+static void ui_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    time_t now_t = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now_t, &tm_now);
+    char clk[8];
+    if (tm_now.tm_year + 1900 >= 2024)
+        snprintf(clk, sizeof(clk), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+    else
+        strcpy(clk, "--:--");
+    lv_label_set_text(g_clock, clk);
+
+    if (g_pinned) return;
+    if (g_touched && lv_tick_elaps(g_last_touch_ms) < TOUCH_IDLE_MS) return;
+    if (lv_tick_elaps(g_last_switch_ms) >= ROTATE_MS)
+        show_page_locked((g_page + 1) % PAGE_COUNT, VIEW_MAIN);
+}
+
 static void build_dashboard(lv_obj_t *scr)
 {
-    lv_color_t c_bg    = lv_color_black();
-    lv_color_t c_panel = lv_color_black();
-    lv_color_t c_white = lv_color_white();
-    lv_color_t c_cyan  = lv_color_make(  0, 200, 255);
-    lv_color_t c_div   = lv_color_make( 30,  80, 160);
-    lv_color_t c_hdiv  = lv_color_make(  0, 140, 220);
-
-    lv_obj_set_style_bg_color(scr, c_bg, 0);
+    lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(scr, 0, 0);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    const int COL_W = 212;
-    const int COL_H = 151;
-    const int GAP   = 2;
-    const int ROW_H = 19;
-    const int HDR_H = 21;
-    const int PAD_X = 5;
+    /* Header: page title, memo, clock */
+    g_title = mk_label(scr, "", &lv_font_montserrat_12, ECAM_WHITE, 8, 3);
+    g_memo  = mk_label(scr, "", &lv_font_montserrat_12, ECAM_AMBER, 0, 3);
+    lv_obj_align(g_memo, LV_ALIGN_TOP_MID, 0, 3);
+    g_clock = mk_label(scr, "--:--", &lv_font_montserrat_12, ECAM_GREEN, 0, 3);
+    lv_obj_align(g_clock, LV_ALIGN_TOP_RIGHT, -8, 3);
+    mk_box(scr, 0, HDR_H - 1, SCR_W, 1, 0x404040);
 
-    const char *titles[3] = {"RECEIVER", "SERVER", "NEAREST"};
-    const char *(*cols[3])[2] = {adsb_fields, server_fields, nearest_fields};
-    int col_rows[3] = {
-        sizeof(adsb_fields)    / sizeof(adsb_fields[0]),
-        sizeof(server_fields)  / sizeof(server_fields[0]),
-        sizeof(nearest_fields) / sizeof(nearest_fields[0]),
-    };
+    /* Body: touch surface holding every page view */
+    lv_obj_t *body = mk_box(scr, 0, HDR_H, SCR_W, BODY_H, 0x000000);
+    lv_obj_add_flag(body, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(body, body_event_cb, LV_EVENT_ALL, NULL);
 
-    for (int c = 0; c < 3; c++) {
-        int x = c * (COL_W + GAP);
-
-        lv_obj_t *panel = lv_obj_create(scr);
-        lv_obj_set_pos(panel, x, 0);
-        lv_obj_set_size(panel, COL_W, COL_H);
-        lv_obj_set_style_bg_color(panel, c_panel, 0);
-        lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(panel, 0, 0);
-        lv_obj_set_style_radius(panel, 0, 0);
-        lv_obj_set_style_pad_all(panel, 0, 0);
-        lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *hdr = lv_label_create(panel);
-        lv_label_set_text(hdr, titles[c]);
-        lv_obj_set_style_text_color(hdr, c_cyan, 0);
-        lv_obj_set_style_text_font(hdr, &lv_font_montserrat_12, 0);
-        lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 4);
-
-        lv_obj_t *hdiv = lv_obj_create(panel);
-        lv_obj_set_pos(hdiv, 0, HDR_H);
-        lv_obj_set_size(hdiv, COL_W, 1);
-        lv_obj_set_style_bg_color(hdiv, c_hdiv, 0);
-        lv_obj_set_style_bg_opa(hdiv, LV_OPA_50, 0);
-        lv_obj_set_style_border_width(hdiv, 0, 0);
-        lv_obj_set_style_radius(hdiv, 0, 0);
-        lv_obj_set_style_pad_all(hdiv, 0, 0);
-
-        for (int r = 0; r < col_rows[c]; r++) {
-            int y = HDR_H + 2 + r * ROW_H;
-
-            lv_obj_t *key = lv_label_create(panel);
-            lv_label_set_text(key, cols[c][r][0]);
-            lv_obj_set_style_text_color(key, c_white, 0);
-            lv_obj_set_style_text_font(key, &lv_font_montserrat_12, 0);
-            lv_obj_set_pos(key, PAD_X, y);
-
-            lv_obj_t *val = lv_label_create(panel);
-            lv_label_set_text(val, cols[c][r][1]);
-            lv_obj_set_style_text_color(val, c_white, 0);
-            lv_obj_set_style_text_font(val, &lv_font_montserrat_12, 0);
-            lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
-            lv_obj_align(val, LV_ALIGN_TOP_RIGHT, -PAD_X, y);
-            if (c == 0 && r < RECV_ROWS) g_recv_val[r] = val;
-            if (c == 1 && r < SERV_ROWS) g_serv_val[r] = val;
-            if (c == 2 && r < NEAR_ROWS) g_near_val[r] = val;
-
-            if (r < col_rows[c] - 1) {
-                lv_obj_t *sep = lv_obj_create(panel);
-                lv_obj_set_pos(sep, PAD_X, y + ROW_H - 2);
-                lv_obj_set_size(sep, COL_W - PAD_X * 2, 1);
-                lv_obj_set_style_bg_color(sep, c_div, 0);
-                lv_obj_set_style_bg_opa(sep, LV_OPA_50, 0);
-                lv_obj_set_style_border_width(sep, 0, 0);
-                lv_obj_set_style_radius(sep, 0, 0);
-                lv_obj_set_style_pad_all(sep, 0, 0);
-            }
+    for (int p = 0; p < PAGE_COUNT; p++) {
+        for (int v = 0; v < VIEW_COUNT; v++) {
+            bool is_list = (p == PAGE_TFC && v == VIEW_ALT);
+            if (!is_list && !CELL_LABELS[p][v][0]) { g_view[p][v] = NULL; continue; }
+            lv_obj_t *view = mk_box(body, 0, 0, SCR_W, BODY_H, 0x000000);
+            lv_obj_set_style_bg_opa(view, LV_OPA_TRANSP, 0);
+            if (is_list) build_list(view);
+            else         build_grid(view, p, v);
+            g_view[p][v] = view;
         }
     }
 
-    /* Weather bar */
-    lv_color_t c_wx_bg  = lv_color_make( 10,  24,  48);
-    lv_color_t c_wx_txt = lv_color_make(180, 220, 255);
-
-    lv_obj_t *wx_bar = lv_obj_create(scr);
-    lv_obj_set_pos(wx_bar, 0, COL_H + 1);
-    lv_obj_set_size(wx_bar, 640, 20);
-    lv_obj_set_style_bg_color(wx_bar, c_wx_bg, 0);
-    lv_obj_set_style_bg_opa(wx_bar, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(wx_bar, 0, 0);
-    lv_obj_set_style_radius(wx_bar, 0, 0);
-    lv_obj_set_style_pad_all(wx_bar, 0, 0);
-    lv_obj_clear_flag(wx_bar, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t *wx_sep = lv_obj_create(scr);
-    lv_obj_set_pos(wx_sep, 0, COL_H);
-    lv_obj_set_size(wx_sep, 640, 1);
-    lv_obj_set_style_bg_color(wx_sep, c_hdiv, 0);
-    lv_obj_set_style_bg_opa(wx_sep, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(wx_sep, 0, 0);
-    lv_obj_set_style_radius(wx_sep, 0, 0);
-    lv_obj_set_style_pad_all(wx_sep, 0, 0);
-
-    g_wx_span = lv_spangroup_create(wx_bar);
-    lv_obj_set_size(g_wx_span, 640, 20);
-    lv_obj_align(g_wx_span, LV_ALIGN_LEFT_MID, 6, 0);
-    lv_spangroup_set_overflow(g_wx_span, LV_SPAN_OVERFLOW_CLIP);
-    lv_spangroup_set_align(g_wx_span, LV_TEXT_ALIGN_LEFT);
-    for (int i = 0; i < 9; i++) {
-        g_wx_spans[i] = lv_spangroup_add_span(g_wx_span);
-        lv_span_set_text(g_wx_spans[i], i == 0 ? "--" : "");
-        lv_style_set_text_color(lv_span_get_style(g_wx_spans[i]), c_wx_txt);
-        lv_style_set_text_font(lv_span_get_style(g_wx_spans[i]), &lv_font_montserrat_12);
+    /* Footer: page tabs + rotation mode */
+    int fy = SCR_H - FTR_H;
+    mk_box(scr, 0, fy, SCR_W, 1, 0x404040);
+    for (int p = 0; p < PAGE_COUNT; p++) {
+        lv_obj_t *tab = mk_box(scr, 6 + p * (TAB_W + 6), fy + 3, TAB_W, FTR_H - 5, 0x000000);
+        lv_obj_set_style_border_color(tab, lv_color_hex(ECAM_WHITE), 0);
+        lv_obj_add_flag(tab, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(tab, tab_event_cb, LV_EVENT_CLICKED, (void *)(intptr_t)p);
+        lv_obj_t *lbl = lv_label_create(tab);
+        lv_label_set_text(lbl, PAGE_CODE[p]);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+        lv_obj_center(lbl);
+        g_tab[p]     = tab;
+        g_tab_lbl[p] = lbl;
     }
-    lv_spangroup_refresh(g_wx_span);
+    g_mode = mk_label(scr, "AUTO", &lv_font_montserrat_12, ECAM_GREEN, 0, 0);
+    lv_obj_set_style_border_color(g_mode, lv_color_hex(ECAM_WHITE), 0);
+    lv_obj_set_style_pad_hor(g_mode, 4, 0);
+    lv_obj_align(g_mode, LV_ALIGN_BOTTOM_RIGHT, -8, -4);
+
+    show_page_locked(PAGE_SRV, VIEW_MAIN);
 }
 
 /* ── Called from .ino after WiFi is ready — switches to dashboard screen ────── */
@@ -501,93 +582,71 @@ void lvgl_switch_to_dashboard(void)
     if (!example_lvgl_lock(2000)) return;
     g_dash_scr = lv_obj_create(NULL);
     build_dashboard(g_dash_scr);
+    lv_timer_create(ui_timer_cb, 1000, NULL);
     lv_scr_load_anim(g_dash_scr, LV_SCR_LOAD_ANIM_FADE_IN, 300, 0, false);
     example_lvgl_unlock();
 }
 
-/* ── Update RECEIVER column values (safe to call from any task) ──────────────  */
-/* vals[5]: {msgs_min, signal, noise, strong, tracks} as formatted strings */
-void lvgl_update_receiver(const char *vals[RECV_ROWS])
+void lvgl_set_cell(int page, int view, int idx, const char *val, uint32_t rgb)
 {
-    if (!g_recv_val[0]) return;
+    if (page < 0 || page >= PAGE_COUNT || view < 0 || view >= VIEW_COUNT) return;
+    if (idx < 0 || idx >= GRID_CELLS || !val) return;
+    lv_obj_t *lbl = g_cell_val[page][view][idx];
+    if (!lbl) return;
     if (!example_lvgl_lock(500)) return;
-    for (int i = 0; i < RECV_ROWS; i++) {
-        if (vals[i]) lv_label_set_text(g_recv_val[i], vals[i]);
+    lv_label_set_text(lbl, val);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(rgb), 0);
+    example_lvgl_unlock();
+}
+
+void lvgl_set_list_row(int row, const char *cols[LIST_COLS], uint32_t rgb)
+{
+    if (row < 0 || row >= LIST_ROWS || !g_list[row][0]) return;
+    if (!example_lvgl_lock(500)) return;
+    for (int c = 0; c < LIST_COLS; c++) {
+        lv_label_set_text(g_list[row][c], cols && cols[c] ? cols[c] : "");
+        lv_obj_set_style_text_color(g_list[row][c], lv_color_hex(rgb), 0);
     }
     example_lvgl_unlock();
 }
 
-/* ── Update NEAREST column values (safe to call from any task) ──────────────  */
-void lvgl_update_nearest(const char *vals[NEAR_ROWS])
+void lvgl_set_memo(const char *text, uint32_t rgb)
 {
-    if (!g_near_val[0]) return;
+    if (!g_memo) return;
     if (!example_lvgl_lock(500)) return;
-    for (int i = 0; i < NEAR_ROWS; i++) {
-        if (vals[i]) lv_label_set_text(g_near_val[i], vals[i]);
-    }
+    lv_label_set_text(g_memo, text ? text : "");
+    lv_obj_set_style_text_color(g_memo, lv_color_hex(rgb), 0);
+    lv_obj_align(g_memo, LV_ALIGN_TOP_MID, 0, 3);
     example_lvgl_unlock();
 }
 
-/* ── Update SERVER column values (safe to call from any task) ───────────────  */
-void lvgl_update_server(const char *vals[SERV_ROWS])
+void lvgl_show_page(int page)
 {
-    if (!g_serv_val[0]) return;
+    if (!g_title) return;
     if (!example_lvgl_lock(500)) return;
-    for (int i = 0; i < SERV_ROWS; i++) {
-        if (vals[i]) lv_label_set_text(g_serv_val[i], vals[i]);
-    }
+    show_page_locked(page, VIEW_MAIN);
     example_lvgl_unlock();
 }
 
-/* ── Update the weather bar spans (safe to call from any task) ───────────────  */
-void lvgl_update_weather(const char *loc, float temp, const char *cond,
-                         float wind, const char *wdir, int hum, float uv,
-                         const char *sr, const char *ss)
+void lvgl_toggle_pin(void)
 {
-    if (!g_wx_span) return;
+    if (!g_title) return;
     if (!example_lvgl_lock(500)) return;
-
-    char s0[24], s1[12], s2[40], s3[20], s5[8], s7[8], s8[32];
-    snprintf(s0, sizeof(s0), "%s  ",              loc);
-    snprintf(s1, sizeof(s1), "%.0f\xc2\xb0""C",  temp);
-    snprintf(s2, sizeof(s2), "  %s  |  W: ",      cond);
-    snprintf(s3, sizeof(s3), "%.0f km/h %s",      wind, wdir);
-    snprintf(s5, sizeof(s5), "%d%%",               hum);
-    snprintf(s7, sizeof(s7), "%.0f",               uv);
-    snprintf(s8, sizeof(s8), "  |  SR: %s  SS: %s", sr, ss);
-
-    lv_color_t c_wx_txt = lv_color_make(180, 220, 255);
-    lv_span_set_text(g_wx_spans[0], s0);       lv_style_set_text_color(lv_span_get_style(g_wx_spans[0]), c_wx_txt);
-    lv_span_set_text(g_wx_spans[1], s1);       lv_style_set_text_color(lv_span_get_style(g_wx_spans[1]), wx_temp_color(temp));
-    lv_span_set_text(g_wx_spans[2], s2);       lv_style_set_text_color(lv_span_get_style(g_wx_spans[2]), c_wx_txt);
-    lv_span_set_text(g_wx_spans[3], s3);       lv_style_set_text_color(lv_span_get_style(g_wx_spans[3]), wx_wind_color(wind));
-    lv_span_set_text_static(g_wx_spans[4], "  |  H: ");  lv_style_set_text_color(lv_span_get_style(g_wx_spans[4]), c_wx_txt);
-    lv_span_set_text(g_wx_spans[5], s5);       lv_style_set_text_color(lv_span_get_style(g_wx_spans[5]), wx_hum_color(hum));
-    lv_span_set_text_static(g_wx_spans[6], "  |  UV: "); lv_style_set_text_color(lv_span_get_style(g_wx_spans[6]), c_wx_txt);
-    lv_span_set_text(g_wx_spans[7], s7);       lv_style_set_text_color(lv_span_get_style(g_wx_spans[7]), wx_uv_color(uv));
-    lv_span_set_text(g_wx_spans[8], s8);       lv_style_set_text_color(lv_span_get_style(g_wx_spans[8]), c_wx_txt);
-    lv_spangroup_refresh(g_wx_span);
-
+    g_pinned = !g_pinned;
+    refresh_chrome();
     example_lvgl_unlock();
 }
 
-/* ── Set the text color of a SERVER column value label ───────────────────────  */
-void lvgl_set_server_val_color(int row, lv_color_t c)
+int  lvgl_current_page(void) { return g_page; }
+bool lvgl_is_pinned(void)    { return g_pinned; }
+
+void lvgl_last_touch(int *x, int *y, uint32_t *age_ms)
 {
-    if (row < 0 || row >= SERV_ROWS || !g_serv_val[row]) return;
-    if (!example_lvgl_lock(500)) return;
-    lv_obj_set_style_text_color(g_serv_val[row], c, 0);
-    example_lvgl_unlock();
+    if (x) *x = g_touch_pt.x;
+    if (y) *y = g_touch_pt.y;
+    if (age_ms) *age_ms = g_touched ? lv_tick_elaps(g_last_touch_ms) : UINT32_MAX;
 }
 
-/* ── Set the text color of a NEAREST column value label ─────────────────────  */
-void lvgl_set_nearest_val_color(int row, lv_color_t c)
-{
-    if (row < 0 || row >= NEAR_ROWS || !g_near_val[row]) return;
-    if (!example_lvgl_lock(500)) return;
-    lv_obj_set_style_text_color(g_near_val[row], c, 0);
-    example_lvgl_unlock();
-}
 
 /* ── Hardware + LVGL init. Spawns LVGL task and shows boot screen. ───────────  */
 void lvgl_port_init(void)

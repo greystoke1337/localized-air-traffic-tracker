@@ -97,15 +97,15 @@ arduino-cli upload --fqbn "..." --port COM7 --input-dir /tmp/tracker-foxtrot-bui
 arduino-cli monitor --port COM7 --config "baudrate=115200"
 ```
 
-### Delta — Waveshare ESP32-S3-Touch-LCD-3.49 (3.49", 320×240)
+### Delta — Waveshare ESP32-S3-Touch-LCD-3.49 (3.49", 640×172)
 
-**Hardware:** Waveshare ESP32-S3-Touch-LCD-3.49 (ESP32-S3 + 3.49" IPS parallel RGB display, capacitive touch).
+**Hardware:** Waveshare ESP32-S3-Touch-LCD-3.49 (ESP32-S3 + 3.49" 640×172 QSPI IPS bar display, capacitive touch).
 
-Same feature set as Echo/Foxtrot, rendered with LVGL v9 (`lvgl_port.c`) instead of TFT_eSPI/LovyanGFX. Proxy-only — no direct-API fallback or SD cache, and no heartbeat reporting.
+Desk assistant with ECAM-style pages that rotate on their own: proxy server stats, nearest traffic and weather. Swipe or tap the footer tabs to change page, tap a page for its alternate view, hold to pin it. Rendered with LVGL v9 (`lvgl_port.c`). Proxy-only — no direct-API fallback or SD cache, and no heartbeat reporting.
 
 ```bash
 ./build.sh delta         # compile + auto-detect port + upload via USB (COM8)
-./build.sh delta compile # compile only
+./build.sh delta-compile # compile only
 ```
 
 ### Golf — Adafruit Matrix Portal M4 (64×32 HUB75 LED matrix)
@@ -168,7 +168,7 @@ Overhead Tracker is one half of a small aviation setup:
 | **This repo** | Web app, Railway proxy, and the Echo / Foxtrot / Delta / Golf displays, built on public ADS-B feeds (adsb.lol, adsb.fi, airplanes.live) |
 | **[adsb_receiver](https://github.com/greystoke1337/adsb_receiver)** | Home ADS-B receiver: Raspberry Pi 3B+ + RTL-SDR running `readsb` / `tar1090`, feeding FlightAware and FlightRadar24, with an ECAM-style 3.5" status screen |
 
-The two meet in a couple of places: the Pi display reads the receiver's local `readsb` data, and Delta pulls receiver stats from `tar1090` on the local network. Everything else uses the public feeds via the proxy.
+The two meet in a couple of places: the Pi display reads the receiver's local `readsb` data, and Echo can read its flights over the local network. Everything else uses the public feeds via the proxy.
 
 ---
 

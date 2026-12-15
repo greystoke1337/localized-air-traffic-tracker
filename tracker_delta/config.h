@@ -9,9 +9,9 @@
 #define HOME_LAT_DEFAULT        -33.8614f
 #define HOME_LON_DEFAULT        151.1397f
 #define LOCATION_NAME           "RUSSELL LEA"
+#define TZ_INFO                 "AEST-10AEDT,M10.1.0,M4.1.0/3"  /* Sydney, for the header clock */
 #define WEATHER_REFRESH_MS      300000UL  /* 5 minutes */
-#define RECEIVER_REFRESH_MS      30000UL  /* 30 seconds */
-#define SERVER_REFRESH_MS        60000UL  /* 60 seconds */
+#define SERVER_REFRESH_MS        10000UL  /* 10 seconds */
 #define NEAREST_REFRESH_MS       10000UL  /* 10 seconds */
 #define PORTAL_TIMEOUT_MS       300000UL  /* 5-minute captive portal timeout */
 #define MAX_AC_COUNT               100    /* max aircraft to scan in fetchNearest */
