@@ -71,8 +71,11 @@ void loop()
     }
     if (now - last_heap_ms >= 30000UL) {
         last_heap_ms = now;
-        logTs("SYS", "heap=%u maxblk=%u uptime=%lus",
-              ESP.getFreeHeap(), ESP.getMaxAllocHeap(), now / 1000);
+        uint32_t flush_us, flush_max_us;
+        lvgl_flush_stats(&flush_us, &flush_max_us);
+        logTs("SYS", "heap=%u maxblk=%u uptime=%lus flush=%ums max=%ums",
+              ESP.getFreeHeap(), ESP.getMaxAllocHeap(), now / 1000,
+              flush_us / 1000, flush_max_us / 1000);
     }
     checkSerialCmd();
 

@@ -28,8 +28,9 @@ static lv_obj_t *g_dash_scr        = NULL;
 static lv_obj_t *g_boot_status_lbl = NULL;
 
 static uint16_t *trans_buf_1 = NULL;
-uint8_t *lvgl_dest = NULL;
-static SemaphoreHandle_t flush_done_semaphore;
+static uint16_t *trans_buf_2 = NULL;
+static SemaphoreHandle_t flush_done_semaphore;   /* one give per finished QSPI chunk */
+static volatile uint32_t s_flush_us_last = 0, s_flush_us_max = 0;
 
 #define LCD_BIT_PER_PIXEL 16
 #define BYTES_PER_PIXEL (LV_COLOR_FORMAT_GET_SIZE(LV_COLOR_FORMAT_RGB565))
@@ -58,38 +59,43 @@ static void example_increase_lvgl_tick(void *arg)
 static void example_lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *color_p)
 {
     esp_lcd_panel_handle_t panel_handle = (esp_lcd_panel_handle_t)lv_display_get_user_data(disp);
+#if (Rotated != USER_DISP_ROT_90)
     lv_draw_sw_rgb565_swap(color_p, lv_area_get_width(area) * lv_area_get_height(area));
+#endif
 #if (Rotated == USER_DISP_ROT_90)
-    lv_display_rotation_t rotation = lv_display_get_rotation(disp);
-    lv_area_t rotated_area;
-    if (rotation != LV_DISPLAY_ROTATION_0) {
-        lv_color_format_t cf = lv_display_get_color_format(disp);
-        rotated_area = *area;
-        lv_display_rotate_area(disp, &rotated_area);
-        uint32_t src_stride  = lv_draw_buf_width_to_stride(lv_area_get_width(area), cf);
-        uint32_t dest_stride = lv_draw_buf_width_to_stride(lv_area_get_width(&rotated_area), cf);
-        int32_t src_w = lv_area_get_width(area);
-        int32_t src_h = lv_area_get_height(area);
-        lv_draw_sw_rotate(color_p, lvgl_dest, src_w, src_h, src_stride, dest_stride, rotation, cf);
-        area = &rotated_area;
+    /* Full-frame render (640x172, landscape) -> panel rows (172 px wide, 640 tall).
+       Rotate 270, byte-swap and copy in one pass straight into two DMA chunk
+       buffers, so filling one chunk overlaps the QSPI send of the other.
+       Mapping matches lv_draw_sw_rotate(270): panel row r = source column r,
+       panel column 171 - y = source row y. */
+    (void)area;
+    int64_t t0 = esp_timer_get_time();
+    const uint16_t *src = (const uint16_t *)color_p;
+    const int src_w  = EXAMPLE_LCD_V_RES;            /* 640 */
+    const int src_h  = EXAMPLE_LCD_H_RES;            /* 172 */
+    const int rows   = LVGL_DMA_BUFF_LEN / (src_h * 2);   /* panel rows per chunk */
+    const int chunks = src_w / rows;
+    uint16_t *bufs[2] = { trans_buf_1, trans_buf_2 };
+    for (int k = 0; k < chunks; k++) {
+        uint16_t *dst = bufs[k & 1];
+        if (k >= 2) xSemaphoreTake(flush_done_semaphore, portMAX_DELAY);   /* chunk k-2 sent */
+        int r0 = k * rows;
+        for (int y = 0; y < src_h; y++) {
+            const uint16_t *s_row = src + y * src_w + r0;
+            uint16_t *d = dst + (src_h - 1 - y);
+            for (int r = 0; r < rows; r++) {
+                uint16_t v = s_row[r];
+                *d = (uint16_t)((v >> 8) | (v << 8));
+                d += src_h;
+            }
+        }
+        esp_lcd_panel_draw_bitmap(panel_handle, 0, r0, src_h, r0 + rows, dst);
     }
-
-    const int flush_coun = (LVGL_SPIRAM_BUFF_LEN / LVGL_DMA_BUFF_LEN);
-    const int offgap     = (EXAMPLE_LCD_V_RES / flush_coun);
-    const int dmalen     = (LVGL_DMA_BUFF_LEN / 2);
-    int offsetx1 = 0, offsety1 = 0;
-    int offsetx2 = EXAMPLE_LCD_H_RES, offsety2 = offgap;
-    uint16_t *map = (uint16_t *)lvgl_dest;
-    xSemaphoreGive(flush_done_semaphore);
-    for (int i = 0; i < flush_coun; i++) {
+    for (int k = chunks < 2 ? chunks : 2; k > 0; k--)
         xSemaphoreTake(flush_done_semaphore, portMAX_DELAY);
-        memcpy(trans_buf_1, map, LVGL_DMA_BUFF_LEN);
-        esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2, offsety2, trans_buf_1);
-        offsety1 += offgap;
-        offsety2 += offgap;
-        map += dmalen;
-    }
-    xSemaphoreTake(flush_done_semaphore, portMAX_DELAY);
+    uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+    s_flush_us_last = us;
+    if (us > s_flush_us_max) s_flush_us_max = us;
     lv_disp_flush_ready(disp);
 #else
     const int flush_coun = (LVGL_SPIRAM_BUFF_LEN / LVGL_DMA_BUFF_LEN);
@@ -775,7 +781,7 @@ static void slide(lv_obj_t *obj, int32_t from, int32_t to, lv_anim_completed_cb_
     lv_anim_set_exec_cb(&a, slide_x_cb);
     lv_anim_set_values(&a, from, to);
     lv_anim_set_duration(&a, SLIDE_MS);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
     if (done) lv_anim_set_completed_cb(&a, done);
     lv_anim_start(&a);
 }
@@ -1093,6 +1099,13 @@ void lvgl_set_wave(const float env[WAVE_BARS])
 
 int lvgl_current_view(void) { return g_view_idx; }
 
+void lvgl_flush_stats(uint32_t *last_us, uint32_t *max_us)
+{
+    *last_us = s_flush_us_last;
+    *max_us  = s_flush_us_max;
+    s_flush_us_max = 0;
+}
+
 static uint32_t level_color(float v, float caution, float warning)
 {
     return v >= warning ? ECAM_RED : v >= caution ? ECAM_AMBER : ECAM_GREEN;
@@ -1255,7 +1268,7 @@ void lvgl_last_touch(int *x, int *y, uint32_t *age_ms)
 /* ── Hardware + LVGL init. Spawns LVGL task and shows boot screen. ───────────  */
 void lvgl_port_init(void)
 {
-    flush_done_semaphore = xSemaphoreCreateBinary();
+    flush_done_semaphore = xSemaphoreCreateCounting(16, 0);
     assert(flush_done_semaphore);
     ESP_LOGI(TAG, "Initialize LCD RESET GPIO");
 
@@ -1325,11 +1338,11 @@ void lvgl_port_init(void)
     assert(buffer_1);
     assert(buffer_2);
     trans_buf_1 = (uint16_t *)heap_caps_malloc(LVGL_DMA_BUFF_LEN, MALLOC_CAP_DMA);
-    assert(trans_buf_1);
+    trans_buf_2 = (uint16_t *)heap_caps_malloc(LVGL_DMA_BUFF_LEN, MALLOC_CAP_DMA);
+    assert(trans_buf_1 && trans_buf_2);
     lv_display_set_buffers(disp, buffer_1, buffer_2, BUFF_SIZE, LV_DISPLAY_RENDER_MODE_FULL);
     lv_display_set_user_data(disp, panel);
 #if (Rotated == USER_DISP_ROT_90)
-    lvgl_dest = (uint8_t *)heap_caps_malloc(BUFF_SIZE, MALLOC_CAP_SPIRAM);
     lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_270);
 #endif
 

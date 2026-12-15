@@ -52,6 +52,8 @@ void lvgl_set_sound_trend(const float vals[SOUND_TREND]);
 void lvgl_set_spectrum(const float bars[SPEC_BARS], const float peaks[SPEC_BARS]);
 void lvgl_set_wave(const float env[WAVE_BARS]);
 int  lvgl_current_view(void);
+/* Time to rotate and send the last frame, and the worst since the previous call */
+void lvgl_flush_stats(uint32_t *last_us, uint32_t *max_us);
 
 /* PC stats from the companion app. A negative value means not available. */
 typedef struct {
