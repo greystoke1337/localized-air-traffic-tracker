@@ -820,10 +820,10 @@ static void show_page_dir(int page, int view, int dir)
     refresh_chrome();
 }
 
+/* Instant switch; only swipes slide (body_event_cb calls show_page_dir) */
 static void show_page_locked(int page, int view)
 {
-    int dir = page == g_page ? 0 : (page > g_page ? 1 : -1);
-    show_page_dir(page, view, dir);
+    show_page_dir(page, view, 0);
 }
 
 static void note_touch(void)
@@ -901,7 +901,7 @@ static void ui_timer_cb(lv_timer_t *t)
     if (lv_tick_elaps(g_last_switch_ms) >= ROTATE_MS) {
         int next = step_page(g_page, 1);
         if (next == PAGE_SYS && stale) next = step_page(next, 1);
-        show_page_dir(next, VIEW_MAIN, 1);
+        show_page_dir(next, VIEW_MAIN, 0);
     }
 }
 
