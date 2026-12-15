@@ -1,48 +1,119 @@
-// ─── Network: weather + receiver fetch ───────────────────────────────────────
-#include <WiFiClient.h>
+// ─── Network: proxy fetches for the SRV, TFC and WX pages ────────────────────
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <assert.h>
+#include <time.h>
 
 /* Static docs: each allocated once on first deserialise, then reused.
    Eliminates the per-call String + JsonDocument heap alloc/free cycle. */
 static JsonDocument s_weather_doc;
 static JsonDocument s_nearest_doc;
 static JsonDocument s_server_doc;
-static JsonDocument s_recv_doc;
 
-void fetchWeather(void) {
+static bool s_srv_fault   = false;
+static bool s_tfc_fault   = false;
+static bool s_wx_fault    = false;
+static char s_squawk[8]   = "";
+
+static void updateMemo(void) {
+    if (s_squawk[0]) {
+        char m[24];
+        snprintf(m, sizeof(m), "SQUAWK %s", s_squawk);
+        lvgl_set_memo(m, ECAM_RED);
+    } else if (s_srv_fault) lvgl_set_memo("PROXY UNREACHABLE", ECAM_AMBER);
+    else if (s_tfc_fault)   lvgl_set_memo("TRAFFIC DATA LOST", ECAM_AMBER);
+    else if (s_wx_fault)    lvgl_set_memo("WEATHER DATA LOST", ECAM_AMBER);
+    else                    lvgl_set_memo("", ECAM_GREEN);
+}
+
+/* GET https://PROXY_HOST<path> into body. Returns false on any failure. */
+static bool proxyGet(const char *tag, const char *path, String &body) {
     assert(strlen(PROXY_HOST) > 0);
     WiFiClientSecure client;
     client.setInsecure();
     HTTPClient http;
-    char url[128];
-    snprintf(url, sizeof(url),
-        "https://%s/weather?lat=%.4f&lon=%.4f",
-        PROXY_HOST, HOME_LAT_DEFAULT, HOME_LON_DEFAULT);
-    if (!http.begin(client, url)) return;
-    http.addHeader("User-Agent", "OverheadTracker-Delta/1.0");
+    char url[160];
+    snprintf(url, sizeof(url), "https://%s%s", PROXY_HOST, path);
+    if (!http.begin(client, url)) return false;
+    http.addHeader("User-Agent", "OverheadTracker-Delta/2.0");
+    http.setConnectTimeout(4000);
     int code = http.GET();
-    if (code != 200) { logTs("WX", "HTTP %d", code); http.end(); return; }
-    String wx_body = http.getString();
+    if (code != 200) { logTs(tag, "HTTP %d", code); http.end(); return false; }
+    /* WiFiClientSecure::available() returns 0 between SSL records (4KB boundaries),
+       which ArduinoJson misreads as EOF. Read the full body first, then parse. */
+    body = http.getString();
     http.end();
-    if (deserializeJson(s_weather_doc, wx_body) != DeserializationError::Ok) {
-        logTs("WX", "parse error"); return;
-    }
-
-    float       temp  = s_weather_doc["temp"]          | 0.0f;
-    const char *cond  = s_weather_doc["condition"]     | "Unknown";
-    float       wind  = s_weather_doc["wind_speed"]    | 0.0f;
-    const char *wdir  = s_weather_doc["wind_cardinal"] | "--";
-    int         hum   = s_weather_doc["humidity"]      | 0;
-    float       uv    = s_weather_doc["uv_index"]      | 0.0f;
-    const char *sr    = s_weather_doc["sunrise"]       | "--:--";
-    const char *ss    = s_weather_doc["sunset"]        | "--:--";
-
-    logTs("WX", "ok temp=%.1f cond=%s", temp, cond);
-    lvgl_update_weather(LOCATION_NAME, temp, cond, wind, wdir, hum, uv, sr, ss);
+    if (body.isEmpty()) { logTs(tag, "empty body"); return false; }
+    return true;
 }
+
+static void localHHMM(char *out, size_t n) {
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    if (tm_now.tm_year + 1900 < 2024) strlcpy(out, "--:--", n);
+    else snprintf(out, n, "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+}
+
+// ─── WX ──────────────────────────────────────────────────────────────────────
+
+void fetchWeather(void) {
+    char path[96];
+    snprintf(path, sizeof(path), "/weather?lat=%.4f&lon=%.4f", HOME_LAT_DEFAULT, HOME_LON_DEFAULT);
+    String body;
+    bool ok = proxyGet("WX", path, body);
+    if (ok && deserializeJson(s_weather_doc, body) != DeserializationError::Ok) {
+        logTs("WX", "parse error");
+        ok = false;
+    }
+    if (s_wx_fault != !ok) { s_wx_fault = !ok; updateMemo(); }
+    if (!ok) return;
+
+    float       temp  = s_weather_doc["temp"]             | 0.0f;
+    float       feels = s_weather_doc["feels_like"]       | 0.0f;
+    const char *cond  = s_weather_doc["condition"]        | "Unknown";
+    float       wind  = s_weather_doc["wind_speed"]       | 0.0f;
+    int         wdeg  = s_weather_doc["wind_dir"]         | 0;
+    const char *wdir  = s_weather_doc["wind_cardinal"]    | "--";
+    int         hum   = s_weather_doc["humidity"]         | 0;
+    float       uv    = s_weather_doc["uv_index"]         | 0.0f;
+    float       vis   = s_weather_doc["visibility_km"]    | 0.0f;
+    float       rain  = s_weather_doc["precipitation_mm"] | 0.0f;
+    const char *sr    = s_weather_doc["sunrise"]          | "--:--";
+    const char *ss    = s_weather_doc["sunset"]           | "--:--";
+
+    char s_temp[12], s_feels[12], s_cond[14], s_wind[16], s_hum[8], s_uv[8];
+    char s_vis[12], s_rain[12], s_wdir[16], s_upd[8];
+    snprintf(s_temp,  sizeof(s_temp),  "%.0f\xc2\xb0""C", temp);
+    snprintf(s_feels, sizeof(s_feels), "%.0f\xc2\xb0""C", feels);
+    strlcpy(s_cond, cond, sizeof(s_cond));
+    for (char *p = s_cond; *p; p++) *p = toupper((unsigned char)*p);
+    snprintf(s_wind,  sizeof(s_wind),  "%.0f %s", wind, wdir);
+    snprintf(s_hum,   sizeof(s_hum),   "%d%%", hum);
+    snprintf(s_uv,    sizeof(s_uv),    "%.0f", uv);
+    snprintf(s_vis,   sizeof(s_vis),   "%.1f KM", vis);
+    snprintf(s_rain,  sizeof(s_rain),  "%.1f MM", rain);
+    snprintf(s_wdir,  sizeof(s_wdir),  "%03d\xc2\xb0 %s", wdeg, wdir);
+    localHHMM(s_upd, sizeof(s_upd));
+
+    uint32_t temp_c = (temp >= 35 || temp <= 2) ? ECAM_AMBER : ECAM_GREEN;
+    lvgl_set_cell(PAGE_WX, VIEW_MAIN, 0, s_temp,  temp_c);
+    lvgl_set_cell(PAGE_WX, VIEW_MAIN, 1, s_feels, ECAM_GREEN);
+    lvgl_set_cell(PAGE_WX, VIEW_MAIN, 2, s_cond,  ECAM_GREEN);
+    lvgl_set_cell(PAGE_WX, VIEW_MAIN, 3, s_wind,  wind >= 40 ? ECAM_AMBER : ECAM_GREEN);
+    lvgl_set_cell(PAGE_WX, VIEW_MAIN, 4, s_hum,   ECAM_GREEN);
+    lvgl_set_cell(PAGE_WX, VIEW_MAIN, 5, s_uv,    uv >= 8 ? ECAM_AMBER : ECAM_GREEN);
+    lvgl_set_cell(PAGE_WX, VIEW_MAIN, 6, sr,      ECAM_GREEN);
+    lvgl_set_cell(PAGE_WX, VIEW_MAIN, 7, ss,      ECAM_GREEN);
+    lvgl_set_cell(PAGE_WX, VIEW_ALT,  0, s_vis,   vis < 5 ? ECAM_AMBER : ECAM_GREEN);
+    lvgl_set_cell(PAGE_WX, VIEW_ALT,  1, s_rain,  ECAM_GREEN);
+    lvgl_set_cell(PAGE_WX, VIEW_ALT,  2, s_wdir,  ECAM_GREEN);
+    lvgl_set_cell(PAGE_WX, VIEW_ALT,  3, s_upd,   ECAM_WHITE);
+    logTs("WX", "ok temp=%s cond=%s", s_temp, s_cond);
+}
+
+// ─── TFC ─────────────────────────────────────────────────────────────────────
 
 static float haversine_km(float lat1, float lon1, float lat2, float lon2) {
     const float R = 6371.0f;
@@ -63,12 +134,15 @@ static const char *flightPhase(int alt, float gs, int baro_rate) {
     return "CRUISING";
 }
 
-/* Scans ac array (capped at MAX_AC_COUNT) and returns the nearest aircraft.
-   Writes the distance in km to *out_dist. Returns a null JsonObject if none. */
-static JsonObject findNearest(JsonArray ac, float *out_dist) {
-    assert(out_dist != NULL);
-    *out_dist = 1e9f;
-    JsonObject best;
+static bool isEmergencySquawk(const char *sq) {
+    return strcmp(sq, "7500") == 0 || strcmp(sq, "7600") == 0 || strcmp(sq, "7700") == 0;
+}
+
+/* Fills out[] with up to LIST_ROWS aircraft sorted by distance (closest first),
+   capped at MAX_AC_COUNT scanned. Returns how many were found. */
+static int findClosest(JsonArray ac, JsonObject out[LIST_ROWS], float out_dist[LIST_ROWS]) {
+    assert(out != NULL && out_dist != NULL);
+    int found = 0;
     int count = 0;
     for (JsonObject a : ac) {
         if (++count > MAX_AC_COUNT) break;
@@ -77,157 +151,159 @@ static JsonObject findNearest(JsonArray ac, float *out_dist) {
         if (strncmp(fl, "SSM1", 4) == 0 || strncmp(fl, "SSM2", 4) == 0) continue;
         float d = haversine_km(HOME_LAT_DEFAULT, HOME_LON_DEFAULT,
                                a["lat"].as<float>(), a["lon"].as<float>());
-        if (d < *out_dist) { *out_dist = d; best = a; }
+        int pos = found < LIST_ROWS ? found : LIST_ROWS;
+        while (pos > 0 && out_dist[pos - 1] > d) pos--;
+        if (pos >= LIST_ROWS) continue;
+        for (int i = (found < LIST_ROWS ? found : LIST_ROWS - 1); i > pos; i--) {
+            out[i] = out[i - 1];
+            out_dist[i] = out_dist[i - 1];
+        }
+        out[pos] = a;
+        out_dist[pos] = d;
+        if (found < LIST_ROWS) found++;
     }
-    return best;
+    return found;
+}
+
+static void trimCallsign(char *s) {
+    for (int i = strlen(s) - 1; i >= 0 && s[i] == ' '; i--) s[i] = '\0';
 }
 
 void fetchNearest(void) {
-    assert(strlen(PROXY_HOST) > 0);
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    char url[128];
-    snprintf(url, sizeof(url),
-        "https://%s/flights?lat=%.4f&lon=%.4f&radius=20",
-        PROXY_HOST, HOME_LAT_DEFAULT, HOME_LON_DEFAULT);
-    if (!http.begin(client, url)) return;
-    http.addHeader("User-Agent", "OverheadTracker-Delta/1.0");
-    int code = http.GET();
-    if (code != 200) { logTs("NEAR", "HTTP %d", code); http.end(); return; }
-
-    /* WiFiClientSecure::available() returns 0 between SSL records (4KB boundaries),
-       which ArduinoJson misreads as EOF. Read the full body first, then parse. */
-    String body = http.getString();
-    http.end();
-    if (body.isEmpty()) { logTs("NEAR", "empty body"); return; }
+    char path[96];
+    snprintf(path, sizeof(path), "/flights?lat=%.4f&lon=%.4f&radius=20",
+             HOME_LAT_DEFAULT, HOME_LON_DEFAULT);
+    String body;
+    bool ok = proxyGet("NEAR", path, body);
 
     /* Build the field filter once and reuse it on every call */
     static JsonDocument s_filter_doc;
     static bool s_filter_ready = false;
     if (!s_filter_ready) {
-        s_filter_doc["ac"][0]["flight"]    = true;
-        s_filter_doc["ac"][0]["t"]         = true;
-        s_filter_doc["ac"][0]["r"]         = true;
-        s_filter_doc["ac"][0]["lat"]       = true;
-        s_filter_doc["ac"][0]["lon"]       = true;
-        s_filter_doc["ac"][0]["alt_baro"]  = true;
-        s_filter_doc["ac"][0]["gs"]        = true;
-        s_filter_doc["ac"][0]["baro_rate"] = true;
-        s_filter_doc["ac"][0]["dep"]       = true;
-        s_filter_doc["ac"][0]["arr"]       = true;
+        const char *fields[] = { "flight", "t", "r", "lat", "lon", "alt_baro", "gs",
+                                 "baro_rate", "dep", "arr", "squawk" };
+        for (const char *f : fields) s_filter_doc["ac"][0][f] = true;
         s_filter_ready = true;
     }
     assert(s_filter_ready);
 
-    DeserializationError near_err = deserializeJson(s_nearest_doc, body,
-            DeserializationOption::Filter(s_filter_doc));
-    if (near_err != DeserializationError::Ok) {
-        logTs("NEAR", "parse error: %s", near_err.c_str()); return;
+    if (ok) {
+        DeserializationError err = deserializeJson(s_nearest_doc, body,
+                DeserializationOption::Filter(s_filter_doc));
+        if (err != DeserializationError::Ok) { logTs("NEAR", "parse error: %s", err.c_str()); ok = false; }
+    }
+    if (s_tfc_fault != !ok) { s_tfc_fault = !ok; updateMemo(); }
+    if (!ok) return;
+
+    JsonObject closest[LIST_ROWS];
+    float dist[LIST_ROWS];
+    int n = findClosest(s_nearest_doc["ac"], closest, dist);
+
+    char new_squawk[8] = "";
+    for (int i = 0; i < n; i++) {
+        const char *sq = closest[i]["squawk"] | "";
+        if (isEmergencySquawk(sq)) { strlcpy(new_squawk, sq, sizeof(new_squawk)); break; }
+    }
+    if (strcmp(new_squawk, s_squawk) != 0) {
+        strlcpy(s_squawk, new_squawk, sizeof(s_squawk));
+        updateMemo();
     }
 
-    JsonArray ac = s_nearest_doc["ac"];
-    const char *none[NEAR_ROWS] = { "--", "--", "--", "--", "--", "--" };
-    if (ac.isNull() || ac.size() == 0) { lvgl_update_nearest(none); return; }
+    for (int r = 0; r < LIST_ROWS; r++) {
+        if (r >= n) { lvgl_set_list_row(r, NULL, ECAM_GREEN); continue; }
+        char c_call[12], c_type[8], c_alt[10], c_dist[12];
+        strlcpy(c_call, closest[r]["flight"] | "--", sizeof(c_call));
+        trimCallsign(c_call);
+        strlcpy(c_type, closest[r]["t"] | "--", sizeof(c_type));
+        int alt = closest[r]["alt_baro"] | 0;
+        snprintf(c_alt,  sizeof(c_alt),  "%d", alt);
+        snprintf(c_dist, sizeof(c_dist), "%.1f KM", dist[r]);
+        const char *phase = flightPhase(alt, closest[r]["gs"] | 0.0f, closest[r]["baro_rate"] | 0);
+        const char *cols[LIST_COLS] = { c_call, c_type, c_alt, c_dist, phase };
+        const char *sq = closest[r]["squawk"] | "";
+        lvgl_set_list_row(r, cols, isEmergencySquawk(sq) ? ECAM_RED : ECAM_GREEN);
+    }
 
-    float best_dist;
-    JsonObject best = findNearest(ac, &best_dist);
-    if (best.isNull()) { lvgl_update_nearest(none); return; }
+    if (n == 0) {
+        for (int i = 0; i < GRID_CELLS; i++)
+            lvgl_set_cell(PAGE_TFC, VIEW_MAIN, i, i == 0 ? "NO TRAFFIC" : "--", ECAM_GREY);
+        const char *none[LIST_COLS] = { "NO TRAFFIC", "", "", "", "" };
+        lvgl_set_list_row(0, none, ECAM_GREY);
+        logTs("NEAR", "ok none");
+        return;
+    }
 
-    const char *call = best["flight"]    | "--";
-    const char *type = best["t"]         | "--";
-    const char *reg  = best["r"]         | "--";
-    const char *dep  = best["dep"]       | (const char *)NULL;
-    const char *arr  = best["arr"]       | (const char *)NULL;
-    int   alt        = best["alt_baro"]  | 0;
-    float gs         = best["gs"]        | 0.0f;
-    int   baro_rate  = best["baro_rate"] | 0;
+    JsonObject best = closest[0];
+    const char *dep = best["dep"] | (const char *)NULL;
+    const char *arr = best["arr"] | (const char *)NULL;
+    int   alt       = best["alt_baro"]  | 0;
+    float gs        = best["gs"]        | 0.0f;
+    int   baro_rate = best["baro_rate"] | 0;
+    const char *sq  = best["squawk"]    | "";
 
-    char s_call[12], s_type[8], s_reg[12], s_route[16], s_dist[12], s_phase[14];
-    strlcpy(s_call, call, sizeof(s_call));
-    for (int i = strlen(s_call) - 1; i >= 0 && s_call[i] == ' '; i--) s_call[i] = '\0';
-    strlcpy(s_type, type, sizeof(s_type));
-    strlcpy(s_reg,  reg,  sizeof(s_reg));
+    char s_call[12], s_type[8], s_reg[12], s_route[16], s_alt[10], s_gs[8], s_dist[12];
+    strlcpy(s_call, best["flight"] | "--", sizeof(s_call));
+    trimCallsign(s_call);
+    strlcpy(s_type, best["t"] | "--", sizeof(s_type));
+    strlcpy(s_reg,  best["r"] | "--", sizeof(s_reg));
     if (dep && arr) snprintf(s_route, sizeof(s_route), "%s-%s", dep, arr);
     else            strlcpy(s_route, "--", sizeof(s_route));
-    snprintf(s_dist,  sizeof(s_dist),  "%.1f km", best_dist);
-    strlcpy(s_phase, flightPhase(alt, gs, baro_rate), sizeof(s_phase));
+    snprintf(s_alt,  sizeof(s_alt),  "%d", alt);
+    snprintf(s_gs,   sizeof(s_gs),   "%.0f", gs);
+    snprintf(s_dist, sizeof(s_dist), "%.1f KM", dist[0]);
+    const char *phase = flightPhase(alt, gs, baro_rate);
 
-    logTs("NEAR", "ok call=%s dist=%s phase=%s", s_call, s_dist, s_phase);
-    const char *vals[NEAR_ROWS] = { s_call, s_type, s_reg, s_route, s_dist, s_phase };
-    lvgl_update_nearest(vals);
-
-    lv_color_t phase_color;
-    if      (strcmp(s_phase, "TAKING OFF")  == 0) phase_color = lv_color_make(  0, 255,  80);
-    else if (strcmp(s_phase, "CLIMBING")    == 0) phase_color = lv_color_make(  0, 210,  80);
-    else if (strcmp(s_phase, "CRUISING")    == 0) phase_color = lv_color_make(  0, 200, 255);
-    else if (strcmp(s_phase, "DESCENDING")  == 0) phase_color = lv_color_make(255, 140,   0);
-    else if (strcmp(s_phase, "LANDING")     == 0) phase_color = lv_color_make(255, 220,   0);
-    else                                          phase_color = lv_color_make(120, 120, 120); /* GROUND */
-    lvgl_set_nearest_val_color(5, phase_color);
+    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 0, s_call,  isEmergencySquawk(sq) ? ECAM_RED : ECAM_GREEN);
+    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 1, s_type,  ECAM_GREEN);
+    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 2, s_reg,   ECAM_GREEN);
+    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 3, s_route, ECAM_GREEN);
+    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 4, s_alt,   ECAM_GREEN);
+    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 5, s_gs,    ECAM_GREEN);
+    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 6, s_dist,  dist[0] < 2.0f ? ECAM_MAGENTA : ECAM_GREEN);
+    lvgl_set_cell(PAGE_TFC, VIEW_MAIN, 7, phase,   strcmp(phase, "GROUND") == 0 ? ECAM_GREY : ECAM_GREEN);
+    logTs("NEAR", "ok n=%d call=%s dist=%s phase=%s", n, s_call, s_dist, phase);
 }
+
+// ─── SRV ─────────────────────────────────────────────────────────────────────
 
 void fetchServer(void) {
-    assert(strlen(PROXY_HOST) > 0);
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    char url[64];
-    snprintf(url, sizeof(url), "https://%s/stats", PROXY_HOST);
-    if (!http.begin(client, url)) return;
-    int code = http.GET();
-    if (code != 200) { logTs("SRV", "HTTP %d", code); http.end(); return; }
-    String srv_body = http.getString();
-    http.end();
-    DeserializationError srv_err = deserializeJson(s_server_doc, srv_body);
-    if (srv_err != DeserializationError::Ok) {
-        logTs("SRV", "parse error: %s", srv_err.c_str()); return;
+    String body;
+    bool ok = proxyGet("SRV", "/stats", body);
+    if (ok) {
+        DeserializationError err = deserializeJson(s_server_doc, body);
+        if (err != DeserializationError::Ok) { logTs("SRV", "parse error: %s", err.c_str()); ok = false; }
+    }
+    if (s_srv_fault != !ok) { s_srv_fault = !ok; updateMemo(); }
+    if (!ok) {
+        lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 0, "FAULT", ECAM_RED);
+        return;
     }
 
-    char s_up[16], s_reqs[16], s_cache[16], s_routes[16], s_clients[16];
-    strlcpy(s_up,        s_server_doc["uptime"]       | "--", sizeof(s_up));
-    snprintf(s_reqs,     sizeof(s_reqs),     "%d", (int)(s_server_doc["totalRequests"] | 0));
-    strlcpy(s_cache,     s_server_doc["cacheHitRate"] | "--", sizeof(s_cache));
-    snprintf(s_routes,   sizeof(s_routes),   "%d", (int)(s_server_doc["knownRoutes"]   | 0));
-    snprintf(s_clients,  sizeof(s_clients),  "%d", (int)(s_server_doc["uniqueClients"] | 0));
+    JsonDocument &d = s_server_doc;
+    int err_1h = d["errorsLastHour"] | 0;
+    char v[VIEW_COUNT][GRID_CELLS][20];
+    strlcpy(v[0][0], "NORM", sizeof(v[0][0]));
+    strlcpy(v[0][1], d["uptime"] | "--", sizeof(v[0][1]));
+    snprintf(v[0][2], sizeof(v[0][2]), "%ld", (long)(d["totalRequests"] | 0L));
+    strlcpy(v[0][3], d["cacheHitRate"] | "--", sizeof(v[0][3]));
+    snprintf(v[0][4], sizeof(v[0][4]), "%d", err_1h);
+    snprintf(v[0][5], sizeof(v[0][5]), "%d", (int)(d["uniqueVisitorsToday"] | 0));
+    snprintf(v[0][6], sizeof(v[0][6]), "%d", (int)(d["knownRoutes"] | 0));
+    snprintf(v[0][7], sizeof(v[0][7]), "%d", (int)(d["uniqueClients"] | 0));
 
-    logTs("SRV", "ok up=%s reqs=%s routes=%s clients=%s", s_up, s_reqs, s_routes, s_clients);
-    const char *vals[SERV_ROWS] = { "OK", s_up, s_reqs, s_cache, s_routes, s_clients };
-    lvgl_update_server(vals);
-    lvgl_set_server_val_color(0, lv_color_make(  0, 210,  80));  /* STATUS OK → green */
-    lvgl_set_server_val_color(5, lv_color_make(  0, 200, 255));  /* CLIENTS → cyan */
-}
+    snprintf(v[1][0], sizeof(v[1][0]), "%d", (int)(d["newRoutesToday"] | 0));
+    snprintf(v[1][1], sizeof(v[1][1]), "%d", (int)(d["cacheEntries"] | 0));
+    snprintf(v[1][2], sizeof(v[1][2]), "%d", (int)(d["routeCacheEntries"] | 0));
+    snprintf(v[1][3], sizeof(v[1][3]), "%d", (int)(d["airportCacheEntries"] | 0));
+    snprintf(v[1][4], sizeof(v[1][4]), "%d", (int)(d["activeUpstream"] | 0));
+    snprintf(v[1][5], sizeof(v[1][5]), "%d", (int)(d["activeRoutes"] | 0));
+    snprintf(v[1][6], sizeof(v[1][6]), "%d", (int)(d["inFlightKeys"] | 0));
+    snprintf(v[1][7], sizeof(v[1][7]), "%ld", (long)(d["errors"] | 0L));
 
-void fetchReceiver(void) {
-    WiFiClient client;
-    HTTPClient http;
-    if (!http.begin(client, "http://airplanes.local/tar1090/data/stats.json")) return;
-    http.setConnectTimeout(3000);
-    int code = http.GET();
-    if (code != 200) { logTs("RECV", "HTTP %d", code); http.end(); return; }
-    String recv_body = http.getString();
-    http.end();
-    if (deserializeJson(s_recv_doc, recv_body) != DeserializationError::Ok) {
-        logTs("RECV", "parse error"); return;
-    }
+    for (int view = 0; view < VIEW_COUNT; view++)
+        for (int i = 0; i < GRID_CELLS; i++)
+            lvgl_set_cell(PAGE_SRV, view, i, v[view][i], ECAM_GREEN);
+    if (err_1h > 0) lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 4, v[0][4], ECAM_AMBER);
 
-    JsonObject lm  = s_recv_doc["last1min"];
-    JsonObject loc = lm["local"];
-
-    int   msgs   = lm["messages_valid"]  | 0;
-    float signal = loc["signal"]         | 0.0f;
-    float noise  = loc["noise"]          | 0.0f;
-    int   strong = loc["strong_signals"] | 0;
-    int   tracks = lm["tracks"]["all"]   | 0;
-
-    char s_msgs[16], s_sig[16], s_noise[16], s_strong[16], s_tracks[16];
-    snprintf(s_msgs,   sizeof(s_msgs),   "%d",        msgs);
-    snprintf(s_sig,    sizeof(s_sig),    "%.1f dBFS", signal);
-    snprintf(s_noise,  sizeof(s_noise),  "%.1f dBFS", noise);
-    snprintf(s_strong, sizeof(s_strong), "%d",        strong);
-    snprintf(s_tracks, sizeof(s_tracks), "%d",        tracks);
-
-    logTs("RECV", "ok msgs=%d tracks=%d", msgs, tracks);
-    const char *vals[RECV_ROWS] = { s_msgs, s_sig, s_noise, s_strong, s_tracks };
-    lvgl_update_receiver(vals);
+    logTs("SRV", "ok up=%s reqs=%s err1h=%d", v[0][1], v[0][2], err_1h);
 }

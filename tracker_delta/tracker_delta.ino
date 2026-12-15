@@ -32,6 +32,7 @@ void setup()
         Serial.printf("[WIFI] failed ssid=%s\n", WIFI_SSID);         delay(3000);
     } else {
         strlcpy(boot_status, "WIFI CONNECTED", sizeof(boot_status));
+        configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
         Serial.printf("[WIFI] ok ssid=%s rssi=%d ip=%s\n",
                       WIFI_SSID, WiFi.RSSI(), WiFi.localIP().toString().c_str());
                 delay(600);
@@ -39,15 +40,13 @@ void setup()
 
     Serial.println("[BOOT] step 5 switching to dashboard");     lvgl_switch_to_dashboard();
     Serial.println("[BOOT] step 6 fetching weather");     fetchWeather();
-    Serial.println("[BOOT] step 7 fetching receiver");     fetchReceiver();
-    Serial.println("[BOOT] step 8 fetching server");     fetchServer();
-    Serial.println("[BOOT] step 9 fetching nearest");     fetchNearest();
-    Serial.println("[BOOT] step 10 setup complete"); }
+    Serial.println("[BOOT] step 7 fetching server");     fetchServer();
+    Serial.println("[BOOT] step 8 fetching nearest");     fetchNearest();
+    Serial.println("[BOOT] step 9 setup complete"); }
 
 void loop()
 {
     static unsigned long last_weather_ms  = 0;
-    static unsigned long last_recv_ms     = 0;
     static unsigned long last_server_ms   = 0;
     static unsigned long last_nearest_ms  = 0;
     static unsigned long last_heap_ms     = 0;
@@ -55,10 +54,6 @@ void loop()
     if (now - last_weather_ms >= WEATHER_REFRESH_MS) {
         last_weather_ms = now;
         fetchWeather();
-    }
-    if (now - last_recv_ms >= RECEIVER_REFRESH_MS) {
-        last_recv_ms = now;
-        fetchReceiver();
     }
     if (now - last_server_ms >= SERVER_REFRESH_MS) {
         last_server_ms = now;

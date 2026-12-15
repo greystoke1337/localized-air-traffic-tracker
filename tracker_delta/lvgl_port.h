@@ -7,20 +7,35 @@
 extern "C" {
 #endif
 
-#define RECV_ROWS 5
-#define SERV_ROWS 6
-#define NEAR_ROWS 6
+/* ECAM palette (0xRRGGBB) */
+#define ECAM_GREEN    0x00E060
+#define ECAM_CYAN     0x00C8FF
+#define ECAM_WHITE    0xFFFFFF
+#define ECAM_AMBER    0xFFA000
+#define ECAM_RED      0xFF2828
+#define ECAM_MAGENTA  0xFF50FF
+#define ECAM_GREY     0x707070
+
+enum { PAGE_SRV, PAGE_TFC, PAGE_WX, PAGE_COUNT };
+enum { VIEW_MAIN, VIEW_ALT, VIEW_COUNT };
+
+#define GRID_CELLS 8   /* 4 columns x 2 rows */
+#define LIST_ROWS  4
+#define LIST_COLS  5
 
 void lvgl_port_init(void);
 void lvgl_switch_to_dashboard(void);
-void lvgl_update_receiver(const char *vals[RECV_ROWS]);
-void lvgl_update_server(const char *vals[SERV_ROWS]);
-void lvgl_update_nearest(const char *vals[NEAR_ROWS]);
-void lvgl_update_weather(const char *loc, float temp, const char *cond,
-                         float wind, const char *wdir, int hum, float uv,
-                         const char *sr, const char *ss);
-void lvgl_set_server_val_color(int row, lv_color_t c);
-void lvgl_set_nearest_val_color(int row, lv_color_t c);
+
+/* Thread-safe setters, callable from the Arduino loop task */
+void lvgl_set_cell(int page, int view, int idx, const char *val, uint32_t rgb);
+void lvgl_set_list_row(int row, const char *cols[LIST_COLS], uint32_t rgb);
+void lvgl_set_memo(const char *text, uint32_t rgb);
+
+void lvgl_show_page(int page);
+void lvgl_toggle_pin(void);
+int  lvgl_current_page(void);
+bool lvgl_is_pinned(void);
+void lvgl_last_touch(int *x, int *y, uint32_t *age_ms);
 
 #ifdef __cplusplus
 }

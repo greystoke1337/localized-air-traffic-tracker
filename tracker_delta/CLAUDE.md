@@ -1,4 +1,6 @@
-# Delta — Waveshare ESP32-S3-Touch-LCD-3.49 (320×240, LVGL v9)
+# Delta — Waveshare ESP32-S3-Touch-LCD-3.49 (640×172 landscape, LVGL v9)
+
+Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`), TFC (nearest aircraft from `/flights`), WX (`/weather`). Swipe to change page, tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned.
 
 ## Build & Flash
 
@@ -32,6 +34,9 @@ wifi      SSID, RSSI, IP, MAC
 config    dump all config constants
 diag      heap + wifi + uptime combined
 fetch     trigger fetchNearest() immediately
+page <n>  show page n (0=SRV 1=TFC 2=WX)
+pin       toggle page pin
+touch     last touch point and its age (check touch mapping)
 state     uptime + heap + wifi status
 restart   reboot device
 help      list all commands
@@ -39,7 +44,7 @@ help      list all commands
 
 Serial output format: `[uptime_s.ms][TAG] message`
 
-Tags: `BOOT`, `WIFI`, `WX`, `NEAR`, `SRV`, `RECV`, `SYS`
+Tags: `BOOT`, `WIFI`, `WX`, `NEAR`, `SRV`, `SYS`
 
 ### Why arduino-cli monitor fails
 
@@ -54,7 +59,8 @@ by default and works correctly.
 Delta uses **LVGL v9** via `lvgl_port.c` — not TFT_eSPI or LovyanGFX.
 
 - All widget creation and LVGL object handles live in `lvgl_port.c`
-- UI updates go through `lvgl_update_*()` functions defined in `lvgl_port.h`
+- UI updates go through `lvgl_set_cell()`, `lvgl_set_list_row()` and `lvgl_set_memo()` in `lvgl_port.h`, using the `ECAM_*` colours defined there
+- Pages, views and cell labels are tables at the top of the dashboard section of `lvgl_port.c` (`PAGE_CODE`, `CELL_LABELS`). Each view is a 4×2 grid of cyan label over green value, except TFC's alternate view, a 4-row closest-aircraft list
 - Do NOT call LVGL APIs directly from `.ino` files — always go through the port layer
 
 ## Network / JSON Pattern
@@ -66,7 +72,6 @@ static JsonDocument s_weather_doc;  // reused every fetchWeather() call
 ```
 
 - All **HTTPS** fetches (`fetchWeather`, `fetchNearest`, `fetchServer`) use `http.getString()` then parse from the `String` — **not** `http.getStream()`. `WiFiClientSecure::available()` returns 0 at SSL record boundaries (every 4 KB), which ArduinoJson misreads as EOF, producing `IncompleteInput` errors.
-- `fetchReceiver` (plain HTTP) also uses `getString()` for consistency, plus `http.setConnectTimeout(3000)` so a missing Pi fails in 3 s instead of the default ~5 s.
 - The ArduinoJson filter for `fetchNearest()` is built once via a `static bool s_filter_ready` flag and reused on every call.
 - Do **not** switch HTTPS fetches back to `getStream()` — the SSL record boundary bug will return.
 
@@ -79,17 +84,17 @@ The portal loop is **bounded** — exits after `PORTAL_TIMEOUT_MS` (5 min) then 
 `assert()` is used for preconditions (NASA Power of Ten style):
 - `assert(strlen(PROXY_HOST) > 0)` before any HTTPS fetch
 - `assert(ssid != NULL && strlen(ssid) > 0)` in `saveWiFiConfig()`
-- `assert(out_dist != NULL)` in `findNearest()`
+- `assert(out != NULL && out_dist != NULL)` in `findClosest()`
 
 Do not remove asserts — they document invariants and catch misuse early.
 
 ## Callsign Filtering
 
-Specific callsigns can be excluded from `findNearest()` in `network.ino`. Currently filtered:
+Specific callsigns can be excluded from `findClosest()` in `network.ino`. Currently filtered:
 
 - `SSM1`, `SSM2` — calibration transponders, not real traffic
 
-To add more, extend the `strncmp` chain in the `findNearest` loop.
+To add more, extend the `strncmp` chain in the `findClosest` loop.
 
 ## Dashboard Placeholder Behaviour
 
@@ -102,8 +107,8 @@ All column values initialise to `"--"` until the first successful fetch. On fetc
 | `tracker_delta.ino` | `setup()` / `loop()`, refresh timers as static locals |
 | `config.h` | Location, proxy host, all timing constants, `MAX_AC_COUNT` |
 | `user_config.h` | GPIO pin assignments, LVGL/display hardware config |
-| `lvgl_port.c` / `lvgl_port.h` | LVGL initialisation, all widget handles, `lvgl_update_*()` API |
-| `network.ino` | `fetchWeather()`, `fetchNearest()`, `fetchReceiver()`, `fetchServer()`; static JsonDocs; callsign filter |
+| `lvgl_port.c` / `lvgl_port.h` | LVGL initialisation, page framework, touch handling, rotation timer, `lvgl_set_*()` API |
+| `network.ino` | `fetchWeather()`, `fetchNearest()`, `fetchServer()`; static JsonDocs; callsign filter; header memo (faults, emergency squawks) |
 | `wifi_setup.ino` | `loadWiFiConfig()`, `saveWiFiConfig()`, `connectWiFi()`, `startCaptivePortal()` |
 | `serial_cmd.ino` | `logTs()`, JSON debug commands, `checkSerialCmd()` |
 
@@ -113,10 +118,9 @@ All column values initialise to `"--"` until the first successful fetch. On fetc
 |----------|---------|--------|
 | `HOME_LAT_DEFAULT` | -33.8614 | Home latitude for geofence centre |
 | `HOME_LON_DEFAULT` | 151.1397 | Home longitude for geofence centre |
-| `LOCATION_NAME` | "RUSSELL LEA" | Displayed in weather bar |
+| `TZ_INFO` | Sydney POSIX TZ | Header clock (NTP) |
 | `WEATHER_REFRESH_MS` | 300000 | Weather re-fetch interval (5 min) |
-| `RECEIVER_REFRESH_MS` | 30000 | Local receiver stats interval |
-| `SERVER_REFRESH_MS` | 60000 | Proxy server stats interval |
+| `SERVER_REFRESH_MS` | 10000 | Proxy server stats interval |
 | `NEAREST_REFRESH_MS` | 10000 | Nearest aircraft interval |
 | `PORTAL_TIMEOUT_MS` | 300000 | Captive portal auto-restart timeout |
 | `MAX_AC_COUNT` | 100 | Max aircraft scanned in `fetchNearest()` |

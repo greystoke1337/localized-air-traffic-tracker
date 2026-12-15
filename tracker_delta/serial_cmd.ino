@@ -13,7 +13,7 @@ void logTs(const char *tag, const char *fmt, ...) {
 
 static void cmdHelp() {
   Serial.println("{\"cmd\":\"help\",\"commands\":[\"help\",\"heap\",\"state\",\"wifi\","
-                 "\"config\",\"diag\",\"fetch\",\"restart\"]}");
+                 "\"config\",\"diag\",\"fetch\",\"page <n>\",\"pin\",\"touch\",\"restart\"]}");
 }
 
 static void cmdHeap() {
@@ -52,9 +52,9 @@ static void cmdConfig() {
   Serial.printf("{\"cmd\":\"config\",\"home_lat\":%.4f,\"home_lon\":%.4f,"
                 "\"location\":\"%s\",\"proxy_host\":\"%s\",\"proxy_port\":%d,"
                 "\"weather_refresh_ms\":%lu,\"nearest_refresh_ms\":%lu,"
-                "\"receiver_refresh_ms\":%lu,\"server_refresh_ms\":%lu}\n",
+                "\"server_refresh_ms\":%lu}\n",
     HOME_LAT_DEFAULT, HOME_LON_DEFAULT, LOCATION_NAME, PROXY_HOST, PROXY_PORT,
-    WEATHER_REFRESH_MS, NEAREST_REFRESH_MS, RECEIVER_REFRESH_MS, SERVER_REFRESH_MS);
+    WEATHER_REFRESH_MS, NEAREST_REFRESH_MS, SERVER_REFRESH_MS);
 }
 
 static void cmdDiag() {
@@ -73,6 +73,24 @@ static void cmdFetch() {
   Serial.printf("{\"cmd\":\"fetch\",\"ok\":true,\"heap\":%u}\n", ESP.getFreeHeap());
 }
 
+static void cmdPage(const String &input) {
+  int page = input.substring(5).toInt();
+  lvgl_show_page(page);
+  Serial.printf("{\"cmd\":\"page\",\"page\":%d}\n", lvgl_current_page());
+}
+
+static void cmdPin() {
+  lvgl_toggle_pin();
+  Serial.printf("{\"cmd\":\"pin\",\"pinned\":%s}\n", lvgl_is_pinned() ? "true" : "false");
+}
+
+static void cmdTouch() {
+  int x, y;
+  uint32_t age;
+  lvgl_last_touch(&x, &y, &age);
+  Serial.printf("{\"cmd\":\"touch\",\"x\":%d,\"y\":%d,\"age_ms\":%lu}\n", x, y, (unsigned long)age);
+}
+
 void checkSerialCmd() {
   if (!Serial.available()) return;
   String input = Serial.readStringUntil('\n');
@@ -89,6 +107,9 @@ void checkSerialCmd() {
   else if (input == "config")  cmdConfig();
   else if (input == "diag")    cmdDiag();
   else if (input == "fetch")   cmdFetch();
+  else if (input.startsWith("page ")) cmdPage(input);
+  else if (input == "pin")     cmdPin();
+  else if (input == "touch")   cmdTouch();
   else if (input == "restart") {
     Serial.println("{\"cmd\":\"restart\",\"ok\":true}");
     Serial.println(">>>CMD_END<<<");
