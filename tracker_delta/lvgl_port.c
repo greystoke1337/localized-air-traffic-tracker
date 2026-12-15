@@ -29,6 +29,11 @@ static lv_obj_t *g_boot_status_lbl = NULL;
 
 static uint16_t *trans_buf_1 = NULL;
 static uint16_t *trans_buf_2 = NULL;
+#if (Rotated == USER_DISP_ROT_90)
+#define CHUNK_BYTES (LVGL_DMA_BUFF_LEN / 2)   /* two half-size buffers = same RAM as one */
+#else
+#define CHUNK_BYTES LVGL_DMA_BUFF_LEN         /* the unrotated path copies whole DMA-length chunks */
+#endif
 static SemaphoreHandle_t flush_done_semaphore;   /* one give per finished QSPI chunk */
 static volatile uint32_t s_flush_us_last = 0, s_flush_us_max = 0;
 
@@ -73,7 +78,7 @@ static void example_lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uin
     const uint16_t *src = (const uint16_t *)color_p;
     const int src_w  = EXAMPLE_LCD_V_RES;            /* 640 */
     const int src_h  = EXAMPLE_LCD_H_RES;            /* 172 */
-    const int rows   = LVGL_DMA_BUFF_LEN / (src_h * 2);   /* panel rows per chunk */
+    const int rows   = CHUNK_BYTES / (src_h * 2);   /* panel rows per chunk */
     const int chunks = src_w / rows;
     uint16_t *bufs[2] = { trans_buf_1, trans_buf_2 };
     for (int k = 0; k < chunks; k++) {
@@ -1337,8 +1342,8 @@ void lvgl_port_init(void)
     uint8_t *buffer_2 = (uint8_t *)heap_caps_malloc(BUFF_SIZE, MALLOC_CAP_SPIRAM);
     assert(buffer_1);
     assert(buffer_2);
-    trans_buf_1 = (uint16_t *)heap_caps_malloc(LVGL_DMA_BUFF_LEN, MALLOC_CAP_DMA);
-    trans_buf_2 = (uint16_t *)heap_caps_malloc(LVGL_DMA_BUFF_LEN, MALLOC_CAP_DMA);
+    trans_buf_1 = (uint16_t *)heap_caps_malloc(CHUNK_BYTES, MALLOC_CAP_DMA);
+    trans_buf_2 = (uint16_t *)heap_caps_malloc(CHUNK_BYTES, MALLOC_CAP_DMA);
     assert(trans_buf_1 && trans_buf_2);
     lv_display_set_buffers(disp, buffer_1, buffer_2, BUFF_SIZE, LV_DISPLAY_RENDER_MODE_FULL);
     lv_display_set_user_data(disp, panel);
