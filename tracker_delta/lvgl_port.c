@@ -28,8 +28,8 @@ static lv_obj_t *g_dash_scr        = NULL;
 static lv_obj_t *g_boot_status_lbl = NULL;
 
 static uint16_t *trans_buf_1 = NULL;
-uint8_t *lvgl_dest = NULL;
 static SemaphoreHandle_t flush_done_semaphore;
+static volatile uint32_t s_flush_us_last = 0, s_flush_us_max = 0;
 
 #define LCD_BIT_PER_PIXEL 16
 #define BYTES_PER_PIXEL (LV_COLOR_FORMAT_GET_SIZE(LV_COLOR_FORMAT_RGB565))
@@ -58,38 +58,41 @@ static void example_increase_lvgl_tick(void *arg)
 static void example_lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *color_p)
 {
     esp_lcd_panel_handle_t panel_handle = (esp_lcd_panel_handle_t)lv_display_get_user_data(disp);
+#if (Rotated != USER_DISP_ROT_90)
     lv_draw_sw_rgb565_swap(color_p, lv_area_get_width(area) * lv_area_get_height(area));
+#endif
 #if (Rotated == USER_DISP_ROT_90)
-    lv_display_rotation_t rotation = lv_display_get_rotation(disp);
-    lv_area_t rotated_area;
-    if (rotation != LV_DISPLAY_ROTATION_0) {
-        lv_color_format_t cf = lv_display_get_color_format(disp);
-        rotated_area = *area;
-        lv_display_rotate_area(disp, &rotated_area);
-        uint32_t src_stride  = lv_draw_buf_width_to_stride(lv_area_get_width(area), cf);
-        uint32_t dest_stride = lv_draw_buf_width_to_stride(lv_area_get_width(&rotated_area), cf);
-        int32_t src_w = lv_area_get_width(area);
-        int32_t src_h = lv_area_get_height(area);
-        lv_draw_sw_rotate(color_p, lvgl_dest, src_w, src_h, src_stride, dest_stride, rotation, cf);
-        area = &rotated_area;
-    }
-
-    const int flush_coun = (LVGL_SPIRAM_BUFF_LEN / LVGL_DMA_BUFF_LEN);
-    const int offgap     = (EXAMPLE_LCD_V_RES / flush_coun);
-    const int dmalen     = (LVGL_DMA_BUFF_LEN / 2);
-    int offsetx1 = 0, offsety1 = 0;
-    int offsetx2 = EXAMPLE_LCD_H_RES, offsety2 = offgap;
-    uint16_t *map = (uint16_t *)lvgl_dest;
+    /* Full-frame render (640x172, landscape) -> panel rows (172 px wide, 640 tall).
+       Rotate 270 and byte-swap straight into the DMA chunk buffer (no separate
+       full-frame rotate pass in PSRAM). Same send/semaphore sequence as the
+       original Waveshare flush. Mapping matches lv_draw_sw_rotate(270): panel
+       row r = source column r, panel column 171 - y = source row y. */
+    (void)area;
+    int64_t t0 = esp_timer_get_time();
+    const uint16_t *src = (const uint16_t *)color_p;
+    const int src_w  = EXAMPLE_LCD_V_RES;            /* 640 */
+    const int src_h  = EXAMPLE_LCD_H_RES;            /* 172 */
+    const int rows   = LVGL_DMA_BUFF_LEN / (src_h * 2);   /* panel rows per chunk */
+    const int chunks = src_w / rows;
     xSemaphoreGive(flush_done_semaphore);
-    for (int i = 0; i < flush_coun; i++) {
+    for (int k = 0; k < chunks; k++) {
         xSemaphoreTake(flush_done_semaphore, portMAX_DELAY);
-        memcpy(trans_buf_1, map, LVGL_DMA_BUFF_LEN);
-        esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2, offsety2, trans_buf_1);
-        offsety1 += offgap;
-        offsety2 += offgap;
-        map += dmalen;
+        int r0 = k * rows;
+        for (int y = 0; y < src_h; y++) {
+            const uint16_t *s_row = src + y * src_w + r0;
+            uint16_t *d = trans_buf_1 + (src_h - 1 - y);
+            for (int r = 0; r < rows; r++) {
+                uint16_t v = s_row[r];
+                *d = (uint16_t)((v >> 8) | (v << 8));
+                d += src_h;
+            }
+        }
+        esp_lcd_panel_draw_bitmap(panel_handle, 0, r0, src_h, r0 + rows, trans_buf_1);
     }
     xSemaphoreTake(flush_done_semaphore, portMAX_DELAY);
+    uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+    s_flush_us_last = us;
+    if (us > s_flush_us_max) s_flush_us_max = us;
     lv_disp_flush_ready(disp);
 #else
     const int flush_coun = (LVGL_SPIRAM_BUFF_LEN / LVGL_DMA_BUFF_LEN);
@@ -321,6 +324,7 @@ static void create_boot_screen(void)
 #define SWIPE_PX       60
 #define TAP_PX         20
 #define PIN_PRESS_MS   800
+#define SLIDE_MS       250
 
 static const char *PAGE_CODE[PAGE_COUNT] = { "SRV", "TFC", "WX", "SYS", "CAB", "VIS" };
 static const char *PAGE_NAME[PAGE_COUNT] = { "SERVER", "TRAFFIC", "WEATHER", "PC SYSTEMS", "ROOM SOUND", "VISUALIZER" };
@@ -427,6 +431,7 @@ static lv_obj_t  *g_sys_graph = NULL;
 static lv_obj_t  *g_sys_fill[3];          /* CPU, GPU, RAM load bars */
 static lv_obj_t  *g_sys_nodata[VIEW_COUNT];
 static lv_obj_t  *g_sys_cores_lbl = NULL;
+static lv_obj_t  *g_fan_row[SYS_FANS], *g_fan_name[SYS_FANS], *g_fan_val[SYS_FANS], *g_fan_fill[SYS_FANS];
 static uint32_t   g_sys_last_ms = 0;
 static bool       g_sys_seen    = false;
 static lv_obj_t  *g_srv_graph = NULL, *g_snd_graph = NULL, *g_spec_graph = NULL, *g_wave_graph = NULL;
@@ -559,7 +564,9 @@ static void build_trend(lv_obj_t *view)
 
 /* ── SYS page (PC stats from the companion app) ─────────────────────────── */
 #define SYS_BAR_W   (CELL_W - 20)
-#define SYS_GRAPH_W 430
+#define SYS_GRAPH_W 230
+#define FAN_X       258
+#define FAN_W       180
 
 static void build_sys_bars(lv_obj_t *view)
 {
@@ -573,11 +580,26 @@ static void build_sys_bars(lv_obj_t *view)
 static void build_sys_alt(lv_obj_t *view)
 {
     const lv_font_t *f12 = &lv_font_montserrat_12;
-    g_sys_cores_lbl = mk_label(view, "LOAD PER CPU THREAD", f12, ECAM_CYAN, TREND_X, 4);
+    g_sys_cores_lbl = mk_label(view, "CPU THREADS", f12, ECAM_CYAN, TREND_X, 4);
     mk_box(view, TREND_X, TREND_BASE, SYS_GRAPH_W, 1, 0x404040);
     g_sys_graph = mk_bargraph(view, &g_sys_bg, TREND_X, TREND_BASE - TREND_MAX_H, SYS_GRAPH_W, TREND_MAX_H,
                               SYS_CORES, 10, 13, false, false, ECAM_GREEN);
     g_sys_bg.n = 0;
+
+    mk_box(view, 248, 6, 1, BODY_H - 12, 0x303030);
+    for (int r = 0; r < SYS_FANS; r++) {
+        lv_obj_t *row = mk_box(view, FAN_X, 4 + r * 32, FAN_W, 28, 0x000000);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        g_fan_name[r] = mk_label(row, "", f12, ECAM_CYAN, 0, 1);
+        g_fan_val[r]  = mk_label(row, "", f12, ECAM_GREEN, 0, 1);
+        lv_obj_set_width(g_fan_val[r], FAN_W - 70);
+        lv_obj_set_style_text_align(g_fan_val[r], LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_x(g_fan_val[r], 70);
+        mk_box(row, 0, 19, FAN_W, 5, 0x303030);
+        g_fan_fill[r] = mk_box(row, 0, 19, 1, 5, ECAM_GREEN);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+        g_fan_row[r] = row;
+    }
 
     static const char *side_lbl[4] = { "CPU CLOCK", "GPU POWER", "DISK C:", "PC UPTIME" };
     mk_box(view, 448, 6, 1, BODY_H - 12, 0x303030);
@@ -709,6 +731,7 @@ static void refresh_chrome(void)
     lv_label_set_text(g_title, title);
 
     for (int p = 0; p < PAGE_COUNT; p++) {
+        if (!g_tab[p]) continue;
         bool on = (p == g_page);
         lv_obj_set_style_border_width(g_tab[p], on ? 1 : 0, 0);
         lv_obj_set_style_text_color(g_tab_lbl[p], lv_color_hex(on ? ECAM_WHITE : ECAM_CYAN), 0);
@@ -719,19 +742,80 @@ static void refresh_chrome(void)
     lv_obj_set_style_border_width(g_mode, g_pinned ? 1 : 0, 0);
 }
 
-/* Caller must hold the LVGL lock */
-static void show_page_locked(int page, int view)
+static bool page_enabled(int p)
 {
-    if (page < 0 || page >= PAGE_COUNT) return;
+#if !SOUND_PAGES
+    if (p == PAGE_CAB || p == PAGE_VIS) return false;
+#endif
+    return p >= 0 && p < PAGE_COUNT;
+}
+
+/* Next enabled page in direction dir (+1 / -1) */
+static int step_page(int from, int dir)
+{
+    int p = from;
+    for (int i = 0; i < PAGE_COUNT; i++) {
+        p = (p + dir + PAGE_COUNT) % PAGE_COUNT;
+        if (page_enabled(p)) return p;
+    }
+    return from;
+}
+
+static void slide_x_cb(void *obj, int32_t v) { lv_obj_set_x((lv_obj_t *)obj, v); }
+
+static void slide_out_done(lv_anim_t *a)
+{
+    lv_obj_t *o = (lv_obj_t *)a->var;
+    lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_x(o, 0);
+}
+
+static void slide(lv_obj_t *obj, int32_t from, int32_t to, lv_anim_completed_cb_t done)
+{
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, obj);
+    lv_anim_set_exec_cb(&a, slide_x_cb);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_duration(&a, SLIDE_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+    if (done) lv_anim_set_completed_cb(&a, done);
+    lv_anim_start(&a);
+}
+
+/* Caller must hold the LVGL lock. dir: +1 slides the new page in from the
+   right, -1 from the left, 0 switches instantly. */
+static void show_page_dir(int page, int view, int dir)
+{
+    if (!page_enabled(page)) return;
     if (view < 0 || view >= VIEW_COUNT || !g_view[page][view]) view = VIEW_MAIN;
+    lv_obj_t *old_v = g_view[g_page][g_view_idx];
+    lv_obj_t *new_v = g_view[page][view];
+    bool animate = dir != 0 && old_v && old_v != new_v && !lv_obj_has_flag(old_v, LV_OBJ_FLAG_HIDDEN);
+
+    lv_anim_delete(NULL, slide_x_cb);   /* a new swipe cuts short the last slide */
     for (int p = 0; p < PAGE_COUNT; p++)
-        for (int v = 0; v < VIEW_COUNT; v++)
-            if (g_view[p][v]) lv_obj_add_flag(g_view[p][v], LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(g_view[page][view], LV_OBJ_FLAG_HIDDEN);
+        for (int v = 0; v < VIEW_COUNT; v++) {
+            lv_obj_t *o = g_view[p][v];
+            if (!o) continue;
+            lv_obj_set_x(o, 0);
+            if (o != new_v && !(animate && o == old_v)) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+        }
+    lv_obj_clear_flag(new_v, LV_OBJ_FLAG_HIDDEN);
+    if (animate) {
+        slide(new_v, dir * SCR_W, 0, NULL);
+        slide(old_v, 0, -dir * SCR_W, slide_out_done);
+    }
     g_page           = page;
     g_view_idx       = view;
     g_last_switch_ms = lv_tick_get();
     refresh_chrome();
+}
+
+/* Instant switch; only swipes slide (body_event_cb calls show_page_dir) */
+static void show_page_locked(int page, int view)
+{
+    show_page_dir(page, view, 0);
 }
 
 static void note_touch(void)
@@ -761,8 +845,8 @@ static void body_event_cb(lv_event_t *e)
     int dy = p.y - g_press_pt.y;
     uint32_t held = lv_tick_elaps(g_press_ms);
 
-    if (dx <= -SWIPE_PX)      show_page_locked((g_page + 1) % PAGE_COUNT, VIEW_MAIN);
-    else if (dx >= SWIPE_PX)  show_page_locked((g_page + PAGE_COUNT - 1) % PAGE_COUNT, VIEW_MAIN);
+    if (dx <= -SWIPE_PX)      show_page_dir(step_page(g_page, 1), VIEW_MAIN, 1);
+    else if (dx >= SWIPE_PX)  show_page_dir(step_page(g_page, -1), VIEW_MAIN, -1);
     else if (LV_ABS(dx) < TAP_PX && LV_ABS(dy) < TAP_PX) {
         if (held >= PIN_PRESS_MS) {
             g_pinned = !g_pinned;
@@ -807,9 +891,9 @@ static void ui_timer_cb(lv_timer_t *t)
         g_holding = false;
     }
     if (lv_tick_elaps(g_last_switch_ms) >= ROTATE_MS) {
-        int next = (g_page + 1) % PAGE_COUNT;
-        if (next == PAGE_SYS && stale) next = (next + 1) % PAGE_COUNT;
-        show_page_locked(next, VIEW_MAIN);
+        int next = step_page(g_page, 1);
+        if (next == PAGE_SYS && stale) next = step_page(next, 1);
+        show_page_dir(next, VIEW_MAIN, 0);
     }
 }
 
@@ -840,6 +924,7 @@ static void build_dashboard(lv_obj_t *scr)
             bool is_trend  = (p == PAGE_SRV && v == VIEW_ALT);
             bool is_sound  = (p == PAGE_CAB || p == PAGE_VIS);
             bool is_sys    = (p == PAGE_SYS);
+            if (!page_enabled(p)) { g_view[p][v] = NULL; continue; }
             if (!is_list && !is_flight && !is_trend && !is_sound && !is_sys && !CELL_LABELS[p][v][0]) {
                 g_view[p][v] = NULL;
                 continue;
@@ -864,8 +949,10 @@ static void build_dashboard(lv_obj_t *scr)
     /* Footer: page tabs + rotation mode */
     int fy = SCR_H - FTR_H;
     mk_box(scr, 0, fy, SCR_W, 1, 0x404040);
+    int slot = 0;
     for (int p = 0; p < PAGE_COUNT; p++) {
-        lv_obj_t *tab = mk_box(scr, 6 + p * (TAB_W + 6), fy + 3, TAB_W, FTR_H - 5, 0x000000);
+        if (!page_enabled(p)) { g_tab[p] = NULL; continue; }
+        lv_obj_t *tab = mk_box(scr, 6 + slot++ * (TAB_W + 6), fy + 3, TAB_W, FTR_H - 5, 0x000000);
         lv_obj_set_style_border_color(tab, lv_color_hex(ECAM_WHITE), 0);
         lv_obj_add_flag(tab, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(tab, tab_event_cb, LV_EVENT_CLICKED, (void *)(intptr_t)p);
@@ -887,7 +974,11 @@ static void build_dashboard(lv_obj_t *scr)
 /* ── Called from .ino after WiFi is ready — switches to dashboard screen ────── */
 void lvgl_switch_to_dashboard(void)
 {
-    if (!example_lvgl_lock(2000)) return;
+    if (!example_lvgl_lock(10000)) {
+        ESP_LOGE(TAG, "dashboard: LVGL lock timeout");
+        printf("[BOOT] dashboard switch failed: LVGL lock timeout\n");
+        return;
+    }
     g_dash_scr = lv_obj_create(NULL);
     build_dashboard(g_dash_scr);
     lv_timer_create(ui_timer_cb, 1000, NULL);
@@ -904,6 +995,13 @@ void lvgl_set_cell(int page, int view, int idx, const char *val, uint32_t rgb)
     if (!example_lvgl_lock(500)) return;
     lv_label_set_text(lbl, val);
     lv_obj_set_style_text_color(lbl, lv_color_hex(rgb), 0);
+    /* Text too wide for one line at 20 px drops to 12 px instead of wrapping into the divider */
+    lv_point_t sz;
+    lv_text_get_size(&sz, val, &lv_font_montserrat_20, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int32_t w = lv_obj_get_style_width(lbl, LV_PART_MAIN);
+    bool small = w > 0 && sz.x > w;
+    lv_obj_set_style_text_font(lbl, small ? &lv_font_montserrat_12 : &lv_font_montserrat_20, 0);
+    lv_obj_set_style_pad_top(lbl, small ? 4 : 0, 0);
     example_lvgl_unlock();
 }
 
@@ -1002,6 +1100,13 @@ void lvgl_set_wave(const float env[WAVE_BARS])
 
 int lvgl_current_view(void) { return g_view_idx; }
 
+void lvgl_flush_stats(uint32_t *last_us, uint32_t *max_us)
+{
+    *last_us = s_flush_us_last;
+    *max_us  = s_flush_us_max;
+    s_flush_us_max = 0;
+}
+
 static uint32_t level_color(float v, float caution, float warning)
 {
     return v >= warning ? ECAM_RED : v >= caution ? ECAM_AMBER : ECAM_GREEN;
@@ -1067,14 +1172,33 @@ void lvgl_set_sys(const lvgl_sys_t *s)
 
     int n = s->cores < 0 ? 0 : (s->cores > SYS_CORES ? SYS_CORES : s->cores);
     g_sys_bg.n = n;
+    if (n > 0) {
+        int step = SYS_GRAPH_W / n;
+        g_sys_bg.step  = step > 16 ? 16 : step;
+        g_sys_bg.bar_w = g_sys_bg.step > 3 ? g_sys_bg.step - 2 : 1;
+    }
     for (int i = 0; i < n; i++) {
         float v = s->core[i] < 0 ? 0 : (s->core[i] > 100 ? 100 : s->core[i]);
         g_sys_bg.h[i] = (int16_t)(v * TREND_MAX_H / 100);
         g_sys_bg.color[i] = level_color(v, 85, 95);
     }
-    snprintf(buf, sizeof(buf), "LOAD PER CPU THREAD (%d)", n);
+    snprintf(buf, sizeof(buf), "CPU THREADS (%d)", n);
     lv_label_set_text(g_sys_cores_lbl, buf);
     lv_obj_invalidate(g_sys_graph);
+
+    for (int r = 0; r < SYS_FANS; r++) {
+        if (r >= s->fans) { lv_obj_add_flag(g_fan_row[r], LV_OBJ_FLAG_HIDDEN); continue; }
+        lv_obj_clear_flag(g_fan_row[r], LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(g_fan_name[r], s->fan_name[r]);
+        float duty = s->fan_duty[r];
+        if (s->fan_rpm[r] <= 0)  snprintf(buf, sizeof(buf), "STOPPED");
+        else if (duty >= 0)      snprintf(buf, sizeof(buf), "%d RPM  %.0f%%", s->fan_rpm[r], duty);
+        else                     snprintf(buf, sizeof(buf), "%d RPM", s->fan_rpm[r]);
+        lv_label_set_text(g_fan_val[r], buf);
+        lv_obj_set_style_text_color(g_fan_val[r], lv_color_hex(s->fan_rpm[r] > 0 ? ECAM_GREEN : ECAM_WHITE), 0);
+        int w = duty > 0 ? (int)((duty > 100 ? 100 : duty) * FAN_W / 100) : 1;
+        lv_obj_set_width(g_fan_fill[r], w < 1 ? 1 : w);
+    }
 
     g_sys_last_ms = lv_tick_get();
     g_sys_seen    = true;
@@ -1219,7 +1343,6 @@ void lvgl_port_init(void)
     lv_display_set_buffers(disp, buffer_1, buffer_2, BUFF_SIZE, LV_DISPLAY_RENDER_MODE_FULL);
     lv_display_set_user_data(disp, panel);
 #if (Rotated == USER_DISP_ROT_90)
-    lvgl_dest = (uint8_t *)heap_caps_malloc(BUFF_SIZE, MALLOC_CAP_SPIRAM);
     lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_270);
 #endif
 

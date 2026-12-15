@@ -27,6 +27,7 @@ enum { VIEW_MAIN, VIEW_ALT, VIEW_COUNT };
 #define SPEC_BARS    32   /* visualizer spectrum bands */
 #define WAVE_BARS    80   /* visualizer level history */
 #define SYS_CORES    32   /* max CPU threads drawn on SYS alt view */
+#define SYS_FANS     4
 
 void lvgl_port_init(void);
 void lvgl_switch_to_dashboard(void);
@@ -51,6 +52,8 @@ void lvgl_set_sound_trend(const float vals[SOUND_TREND]);
 void lvgl_set_spectrum(const float bars[SPEC_BARS], const float peaks[SPEC_BARS]);
 void lvgl_set_wave(const float env[WAVE_BARS]);
 int  lvgl_current_view(void);
+/* Time to rotate and send the last frame, and the worst since the previous call */
+void lvgl_flush_stats(uint32_t *last_us, uint32_t *max_us);
 
 /* PC stats from the companion app. A negative value means not available. */
 typedef struct {
@@ -61,6 +64,10 @@ typedef struct {
     float uptime_h;
     int   cores;
     float core[SYS_CORES];
+    int   fans;
+    char  fan_name[SYS_FANS][10];
+    int   fan_rpm[SYS_FANS];
+    float fan_duty[SYS_FANS];   /* % or negative */
 } lvgl_sys_t;
 void lvgl_set_sys(const lvgl_sys_t *s);
 void lvgl_set_list_row(int row, const char *cols[LIST_COLS], uint32_t rgb);

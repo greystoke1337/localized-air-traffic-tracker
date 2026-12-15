@@ -29,6 +29,7 @@ PAUSE_FILE = Path.home() / ".delta-sys-pause"
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "delta-sys"
 LHM_URL = "http://127.0.0.1:8085/data.json"
 CPU_TEMP_NAMES = ("Core (Tctl/Tdie)", "CPU Package", "Tctl/Tdie", "Tdie", "Tctl", "Package")
+MAX_FANS = 4
 
 log = logging.getLogger("delta-sys")
 
@@ -106,10 +107,12 @@ class LibreHardwareMonitor:
     def __init__(self):
         self.next_try = 0.0
         self.warned = False
+        self.fans_seen = set()   # board fan headers that have ever spun
 
     def read(self):
+        """Returns (cpu temp C, cpu GHz, fans) where fans is [[name, rpm, duty %], ...]."""
         if time.monotonic() < self.next_try:
-            return None, None
+            return None, None, []
         try:
             with urllib.request.urlopen(LHM_URL, timeout=0.5) as r:
                 tree = json.load(r)
@@ -118,25 +121,52 @@ class LibreHardwareMonitor:
                 log.info("LibreHardwareMonitor web server not reachable at %s; CPU temp shows --", LHM_URL)
                 self.warned = True
             self.next_try = time.monotonic() + 30
-            return None, None
+            return None, None, []
         self.warned = False
-        temps, clocks = {}, []
+        temps, clocks, rpm, duty = {}, [], {}, {}
 
-        def walk(node, in_cpu):
-            in_cpu = in_cpu or "cpu" in str(node.get("ImageURL", "")).lower()
+        def walk(node, kind, group):
+            image = str(node.get("ImageURL", "")).lower()
+            if "cpu" in image:
+                kind = "cpu"
+            elif "nvidia" in image or "ati" in image or "intel.png" in image:
+                kind = "gpu"
             text, value = node.get("Text", ""), str(node.get("Value", ""))
-            if in_cpu and value.endswith("°C") and text not in temps:
+            if kind == "cpu" and value.endswith("°C") and text not in temps:
                 temps[text] = number(value)
-            if in_cpu and value.endswith("MHz") and text.startswith("Core #"):
+            if kind == "cpu" and value.endswith("MHz") and text.startswith("Core #"):
                 clocks.append(number(value))
+            if group == "Fans" and value.endswith("RPM"):
+                rpm[(kind, text)] = number(value)
+            if group == "Controls" and value.endswith("%"):
+                duty[(kind, text)] = number(value)
             for child in node.get("Children", []):
-                walk(child, in_cpu)
+                walk(child, kind, text if text in ("Fans", "Controls") else group)
 
-        walk(tree, False)
+        walk(tree, None, None)
         temp = next((temps[n] for n in CPU_TEMP_NAMES if temps.get(n) is not None), None)
         clocks = [c for c in clocks if c]
         ghz = sum(clocks) / len(clocks) / 1000 if clocks else None
-        return temp, ghz
+
+        board, gpu = [], []
+        for (kind, name), r in rpm.items():
+            if kind == "gpu":
+                if not gpu:   # one entry for the card; its fans run together
+                    gpu.append(["GPU", r, duty.get((kind, name))])
+                continue
+            if r:
+                self.fans_seen.add(name)
+            if name in self.fans_seen:
+                board.append([fan_label(name), r, duty.get((kind, name))])
+        board.sort(key=lambda f: (not f[0].startswith("CPU"), f[0]))
+        fans = board[:MAX_FANS - len(gpu)] + gpu
+        return temp, ghz, [[n, round(r or 0), round(d) if d is not None else -1] for n, r, d in fans]
+
+
+def fan_label(name):
+    name = name.replace("Chassis Fan #", "CASE ").replace("Chassis Fan ", "CASE ")
+    name = name.replace("CPU Optional Fan", "CPU OPT").replace(" Fan", "")
+    return name.upper()[:8]
 
 
 def number(text):
@@ -174,7 +204,7 @@ class Stats:
         up = (sent - self.net_prev[0]) * 8 / dt / 1e6
         dn = (recv - self.net_prev[1]) * 8 / dt / 1e6
         self.net_prev, self.net_time = (sent, recv), now
-        cpu_temp, ghz = self.lhm.read()
+        cpu_temp, ghz, fans = self.lhm.read()
         if ghz is None:
             freq = psutil.cpu_freq()
             ghz = freq.current / 1000 if freq and freq.current else None
@@ -188,6 +218,7 @@ class Stats:
             "dn": max(dn, 0), "up": max(up, 0),
             "upH": (time.time() - psutil.boot_time()) / 3600,
             "cores": [round(c) for c in cores],
+            "fans": fans or None,
         }
         return {k: round(v, 2) if isinstance(v, float) else v for k, v in msg.items() if v is not None}
 
