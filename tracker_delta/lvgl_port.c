@@ -34,7 +34,7 @@ static uint16_t *trans_buf_2 = NULL;
 #else
 #define CHUNK_BYTES LVGL_DMA_BUFF_LEN         /* the unrotated path copies whole DMA-length chunks */
 #endif
-static SemaphoreHandle_t flush_done_semaphore;   /* one give per finished QSPI chunk */
+static SemaphoreHandle_t flush_done_semaphore;   /* used by the unrotated flush path only */
 static volatile uint32_t s_flush_us_last = 0, s_flush_us_max = 0;
 
 #define LCD_BIT_PER_PIXEL 16
@@ -71,6 +71,9 @@ static void example_lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uin
     /* Full-frame render (640x172, landscape) -> panel rows (172 px wide, 640 tall).
        Rotate 270, byte-swap and copy in one pass straight into two DMA chunk
        buffers, so filling one chunk overlaps the QSPI send of the other.
+       No semaphore wait: esp_lcd's SPI tx_color first waits for the previous
+       colour transfer, so once draw_bitmap(k) returns chunk k-1 has gone out
+       and its buffer (reused for chunk k+1) is free.
        Mapping matches lv_draw_sw_rotate(270): panel row r = source column r,
        panel column 171 - y = source row y. */
     (void)area;
@@ -83,7 +86,6 @@ static void example_lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uin
     uint16_t *bufs[2] = { trans_buf_1, trans_buf_2 };
     for (int k = 0; k < chunks; k++) {
         uint16_t *dst = bufs[k & 1];
-        if (k >= 2) xSemaphoreTake(flush_done_semaphore, portMAX_DELAY);   /* chunk k-2 sent */
         int r0 = k * rows;
         for (int y = 0; y < src_h; y++) {
             const uint16_t *s_row = src + y * src_w + r0;
@@ -96,8 +98,6 @@ static void example_lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uin
         }
         esp_lcd_panel_draw_bitmap(panel_handle, 0, r0, src_h, r0 + rows, dst);
     }
-    for (int k = chunks < 2 ? chunks : 2; k > 0; k--)
-        xSemaphoreTake(flush_done_semaphore, portMAX_DELAY);
     uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
     s_flush_us_last = us;
     if (us > s_flush_us_max) s_flush_us_max = us;
@@ -1273,7 +1273,7 @@ void lvgl_last_touch(int *x, int *y, uint32_t *age_ms)
 /* ── Hardware + LVGL init. Spawns LVGL task and shows boot screen. ───────────  */
 void lvgl_port_init(void)
 {
-    flush_done_semaphore = xSemaphoreCreateCounting(16, 0);
+    flush_done_semaphore = xSemaphoreCreateBinary();
     assert(flush_done_semaphore);
     ESP_LOGI(TAG, "Initialize LCD RESET GPIO");
 
