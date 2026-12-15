@@ -14,6 +14,7 @@
 #define SERVER_REFRESH_MS        10000UL  /* 10 seconds */
 #define NEAREST_REFRESH_MS       10000UL  /* 10 seconds */
 #define PORTAL_TIMEOUT_MS       300000UL  /* 5-minute captive portal timeout */
+#define AUTO_CALL_HOLD_MS        20000UL  /* TFC auto page call hold time */
 #define MAX_AC_COUNT               100    /* max aircraft to scan in fetchNearest */
 
 #endif

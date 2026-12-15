@@ -334,8 +334,8 @@ static const char *CELL_LABELS[PAGE_COUNT][VIEW_COUNT][GRID_CELLS] = {
           "UPSTREAM", "ROUTE LOOKUPS", "IN FLIGHT", "ERRORS TOTAL" },
     },
     [PAGE_TFC] = {
-        { "CALLSIGN", "TYPE", "REG", "ROUTE", "ALT FT", "GS KT", "DIST", "PHASE" },
-        { NULL },
+        { NULL },   /* flight card, see build_flight() */
+        { NULL },   /* closest list, see build_list() */
     },
     [PAGE_WX] = {
         { "TEMP", "FEELS LIKE", "CONDITIONS", "WIND KM/H", "HUMIDITY", "UV", "SUNRISE", "SUNSET" },
@@ -349,6 +349,12 @@ static const int   LIST_X[LIST_COLS]   = { 10, 150, 260, 390, 500 };
 static lv_obj_t *g_view[PAGE_COUNT][VIEW_COUNT];
 static lv_obj_t *g_cell_val[PAGE_COUNT][VIEW_COUNT][GRID_CELLS];
 static lv_obj_t *g_list[LIST_ROWS][LIST_COLS];
+
+enum { FL_CALL, FL_AIRLINE, FL_CAT, FL_TYPE, FL_REG, FL_ROUTE,
+       FL_PHASE, FL_SQK, FL_ALT, FL_VS, FL_GS, FL_DIST, FL_COUNT };
+static lv_obj_t *g_fl[FL_COUNT];
+static uint32_t  g_hold_until_ms = 0;
+static bool      g_holding       = false;
 static lv_obj_t *g_title  = NULL;
 static lv_obj_t *g_memo   = NULL;
 static lv_obj_t *g_clock  = NULL;
@@ -418,6 +424,36 @@ static void build_list(lv_obj_t *view)
         for (int c = 0; c < LIST_COLS; c++)
             g_list[r][c] = mk_label(view, r == 0 && c == 0 ? "--" : "",
                                     &lv_font_montserrat_20, ECAM_GREEN, LIST_X[c], 24 + r * 26);
+}
+
+static void build_flight(lv_obj_t *view)
+{
+    const lv_font_t *f12 = &lv_font_montserrat_12;
+    const lv_font_t *f20 = &lv_font_montserrat_20;
+
+    g_fl[FL_CALL]    = mk_label(view, "--", f20, ECAM_GREEN, 10, 2);
+    g_fl[FL_AIRLINE] = mk_label(view, "",   f12, ECAM_WHITE, 10, 26);
+    g_fl[FL_CAT]     = mk_label(view, "TYPE", f12, ECAM_CYAN, 220, 4);
+    g_fl[FL_TYPE]    = mk_label(view, "--", f20, ECAM_GREEN, 220, 18);
+    mk_label(view, "REG", f12, ECAM_CYAN, 450, 4);
+    g_fl[FL_REG]     = mk_label(view, "--", f20, ECAM_GREEN, 450, 18);
+    mk_box(view, 6, 44, SCR_W - 12, 1, 0x303030);
+
+    mk_label(view, "ROUTE", f12, ECAM_CYAN, 10, 48);
+    g_fl[FL_ROUTE]   = mk_label(view, "--", f20, ECAM_GREEN, 10, 62);
+    lv_obj_set_width(g_fl[FL_ROUTE], SCR_W - 20);
+    mk_box(view, 6, 86, SCR_W - 12, 1, 0x303030);
+
+    static const char *dash_lbl[4] = { "PHASE", "ALT FT", "GS KT", "DIST" };
+    static const int   dash_val[4] = { FL_PHASE, FL_ALT, FL_GS, FL_DIST };
+    for (int c = 0; c < 4; c++) {
+        int x = c * CELL_W;
+        if (c > 0) mk_box(view, x, 90, 1, BODY_H - 94, 0x303030);
+        mk_label(view, dash_lbl[c], f12, ECAM_CYAN, x + 10, 90);
+        g_fl[dash_val[c]] = mk_label(view, "--", f20, ECAM_GREEN, x + 10, 104);
+    }
+    g_fl[FL_SQK] = mk_label(view, "", f12, ECAM_GREEN, 0 * CELL_W + 70, 90);
+    g_fl[FL_VS]  = mk_label(view, "", f12, ECAM_GREEN, 1 * CELL_W + 70, 90);
 }
 
 static void refresh_chrome(void)
@@ -517,6 +553,10 @@ static void ui_timer_cb(lv_timer_t *t)
 
     if (g_pinned) return;
     if (g_touched && lv_tick_elaps(g_last_touch_ms) < TOUCH_IDLE_MS) return;
+    if (g_holding) {
+        if ((int32_t)(lv_tick_get() - g_hold_until_ms) < 0) return;
+        g_holding = false;
+    }
     if (lv_tick_elaps(g_last_switch_ms) >= ROTATE_MS)
         show_page_locked((g_page + 1) % PAGE_COUNT, VIEW_MAIN);
 }
@@ -543,11 +583,13 @@ static void build_dashboard(lv_obj_t *scr)
 
     for (int p = 0; p < PAGE_COUNT; p++) {
         for (int v = 0; v < VIEW_COUNT; v++) {
-            bool is_list = (p == PAGE_TFC && v == VIEW_ALT);
-            if (!is_list && !CELL_LABELS[p][v][0]) { g_view[p][v] = NULL; continue; }
+            bool is_list   = (p == PAGE_TFC && v == VIEW_ALT);
+            bool is_flight = (p == PAGE_TFC && v == VIEW_MAIN);
+            if (!is_list && !is_flight && !CELL_LABELS[p][v][0]) { g_view[p][v] = NULL; continue; }
             lv_obj_t *view = mk_box(body, 0, 0, SCR_W, BODY_H, 0x000000);
             lv_obj_set_style_bg_opa(view, LV_OPA_TRANSP, 0);
-            if (is_list) build_list(view);
+            if (is_list)        build_list(view);
+            else if (is_flight) build_flight(view);
             else         build_grid(view, p, v);
             g_view[p][v] = view;
         }
@@ -596,6 +638,34 @@ void lvgl_set_cell(int page, int view, int idx, const char *val, uint32_t rgb)
     if (!example_lvgl_lock(500)) return;
     lv_label_set_text(lbl, val);
     lv_obj_set_style_text_color(lbl, lv_color_hex(rgb), 0);
+    example_lvgl_unlock();
+}
+
+void lvgl_set_flight(const lvgl_flight_t *f)
+{
+    if (!f || !g_fl[FL_CALL]) return;
+    if (!example_lvgl_lock(500)) return;
+    const char *txt[FL_COUNT] = {
+        f->callsign, f->airline, f->category, f->type_name, f->reg, f->route,
+        f->phase, f->squawk, f->alt, f->vs, f->gs, f->dist,
+    };
+    for (int i = 0; i < FL_COUNT; i++)
+        lv_label_set_text(g_fl[i], txt[i] ? txt[i] : "");
+    lv_obj_set_style_text_color(g_fl[FL_CALL],  lv_color_hex(f->callsign_rgb), 0);
+    lv_obj_set_style_text_color(g_fl[FL_PHASE], lv_color_hex(f->phase_rgb), 0);
+    lv_obj_set_style_text_color(g_fl[FL_SQK],   lv_color_hex(f->squawk_rgb), 0);
+    lv_obj_set_style_text_color(g_fl[FL_VS],    lv_color_hex(f->vs_rgb), 0);
+    lv_obj_set_style_text_color(g_fl[FL_DIST],  lv_color_hex(f->dist_rgb), 0);
+    example_lvgl_unlock();
+}
+
+void lvgl_auto_call(int page, uint32_t hold_ms)
+{
+    if (!g_title || g_pinned) return;
+    if (!example_lvgl_lock(500)) return;
+    show_page_locked(page, VIEW_MAIN);
+    g_holding       = true;
+    g_hold_until_ms = lv_tick_get() + hold_ms;
     example_lvgl_unlock();
 }
 

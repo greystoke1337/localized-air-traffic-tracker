@@ -1,6 +1,7 @@
 #include "user_config.h"
 #include "config.h"
 #include "lvgl_port.h"
+#include "lookup_tables.h"
 #include "esp_err.h"
 #include "i2c_bsp.h"
 #include "src/lcd_bl_bsp/lcd_bl_pwm_bsp.h"
