@@ -158,6 +158,7 @@ class LibreHardwareMonitor:
                 self.fans_seen.add(name)
             if name in self.fans_seen:
                 board.append([fan_label(name), r, duty.get((kind, name))])
+        board.sort(key=lambda f: (not f[0].startswith("CPU"), f[0]))
         fans = board[:MAX_FANS - len(gpu)] + gpu
         return temp, ghz, [[n, round(r or 0), round(d) if d is not None else -1] for n, r, d in fans]
 
