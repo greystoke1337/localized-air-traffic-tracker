@@ -12,6 +12,7 @@ static JsonDocument s_nearest_doc;
 static JsonDocument s_server_doc;
 
 static bool s_srv_fault   = false;
+static bool s_srv_degraded = false;
 static bool s_tfc_fault   = false;
 static bool s_wx_fault    = false;
 static char s_squawk[8]   = "";
@@ -22,6 +23,7 @@ static void updateMemo(void) {
         snprintf(m, sizeof(m), "SQUAWK %s", s_squawk);
         lvgl_set_memo(m, ECAM_RED);
     } else if (s_srv_fault) lvgl_set_memo("PROXY UNREACHABLE", ECAM_AMBER);
+    else if (s_srv_degraded) lvgl_set_memo("PROXY DEGRADED", ECAM_AMBER);
     else if (s_tfc_fault)   lvgl_set_memo("TRAFFIC DATA LOST", ECAM_AMBER);
     else if (s_wx_fault)    lvgl_set_memo("WEATHER DATA LOST", ECAM_AMBER);
     else                    lvgl_set_memo("", ECAM_GREEN);
@@ -346,37 +348,60 @@ void fetchServer(void) {
         DeserializationError err = deserializeJson(s_server_doc, body);
         if (err != DeserializationError::Ok) { logTs("SRV", "parse error: %s", err.c_str()); ok = false; }
     }
-    if (s_srv_fault != !ok) { s_srv_fault = !ok; updateMemo(); }
     if (!ok) {
+        if (!s_srv_fault) { s_srv_fault = true; updateMemo(); }
         lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 0, "FAULT", ECAM_RED);
         return;
     }
 
     JsonDocument &d = s_server_doc;
-    int err_1h = d["errorsLastHour"] | 0;
-    char v[VIEW_COUNT][GRID_CELLS][20];
-    strlcpy(v[0][0], "NORM", sizeof(v[0][0]));
-    strlcpy(v[0][1], d["uptime"] | "--", sizeof(v[0][1]));
-    snprintf(v[0][2], sizeof(v[0][2]), "%ld", (long)(d["totalRequests"] | 0L));
-    strlcpy(v[0][3], d["cacheHitRate"] | "--", sizeof(v[0][3]));
-    snprintf(v[0][4], sizeof(v[0][4]), "%d", err_1h);
-    snprintf(v[0][5], sizeof(v[0][5]), "%d", (int)(d["uniqueVisitorsToday"] | 0));
-    snprintf(v[0][6], sizeof(v[0][6]), "%d", (int)(d["knownRoutes"] | 0));
-    snprintf(v[0][7], sizeof(v[0][7]), "%d", (int)(d["uniqueClients"] | 0));
+    int   err_1h  = d["errorsLastHour"] | 0;
+    int   resp_ms = d["avgResponseMs"]  | 0;
+    int   mem_mb  = d["memoryMB"]       | 0;
+    float cpu     = d["cpuPercent"]     | 0.0f;
 
-    snprintf(v[1][0], sizeof(v[1][0]), "%d", (int)(d["newRoutesToday"] | 0));
-    snprintf(v[1][1], sizeof(v[1][1]), "%d", (int)(d["cacheEntries"] | 0));
-    snprintf(v[1][2], sizeof(v[1][2]), "%d", (int)(d["routeCacheEntries"] | 0));
-    snprintf(v[1][3], sizeof(v[1][3]), "%d", (int)(d["airportCacheEntries"] | 0));
-    snprintf(v[1][4], sizeof(v[1][4]), "%d", (int)(d["activeUpstream"] | 0));
-    snprintf(v[1][5], sizeof(v[1][5]), "%d", (int)(d["activeRoutes"] | 0));
-    snprintf(v[1][6], sizeof(v[1][6]), "%d", (int)(d["inFlightKeys"] | 0));
-    snprintf(v[1][7], sizeof(v[1][7]), "%ld", (long)(d["errors"] | 0L));
+    uint16_t trend[TREND_POINTS] = {};
+    JsonArray rpm = d["requestsPerMinute"];
+    int i = 0;
+    for (JsonVariant v : rpm) {
+        if (i >= TREND_POINTS) break;
+        trend[i++] = v.as<uint16_t>();
+    }
+    /* Last bucket is the minute in progress, so report the last complete one */
+    int req_min = TREND_POINTS >= 2 ? trend[TREND_POINTS - 2] : 0;
 
-    for (int view = 0; view < VIEW_COUNT; view++)
-        for (int i = 0; i < GRID_CELLS; i++)
-            lvgl_set_cell(PAGE_SRV, view, i, v[view][i], ECAM_GREEN);
-    if (err_1h > 0) lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 4, v[0][4], ECAM_AMBER);
+    bool degraded = resp_ms > SRV_SLOW_MS || err_1h > SRV_ERR_1H_MAX;
+    if (s_srv_fault || s_srv_degraded != degraded) {
+        s_srv_fault    = false;
+        s_srv_degraded = degraded;
+        updateMemo();
+    }
 
-    logTs("SRV", "ok up=%s reqs=%s err1h=%d", v[0][1], v[0][2], err_1h);
+    char s_reqm[12], s_err[12], s_resp[16], s_mem[16], s_cpu[12];
+    char s_vis[12], s_new[12], s_routes[12], s_clients[12];
+    snprintf(s_reqm,    sizeof(s_reqm),    "%d", req_min);
+    snprintf(s_err,     sizeof(s_err),     "%d", err_1h);
+    snprintf(s_resp,    sizeof(s_resp),    "%d MS", resp_ms);
+    snprintf(s_mem,     sizeof(s_mem),     "%d MB", mem_mb);
+    snprintf(s_cpu,     sizeof(s_cpu),     "%.1f%%", cpu);
+    snprintf(s_vis,     sizeof(s_vis),     "%d", (int)(d["uniqueVisitorsToday"] | 0));
+    snprintf(s_new,     sizeof(s_new),     "%d", (int)(d["newRoutesToday"]      | 0));
+    snprintf(s_routes,  sizeof(s_routes),  "%d", (int)(d["knownRoutes"]         | 0));
+    snprintf(s_clients, sizeof(s_clients), "%d", (int)(d["uniqueClients"]       | 0));
+
+    lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 0, degraded ? "DEGRADED" : "NORM", degraded ? ECAM_AMBER : ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 1, d["uptime"] | "--", ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 2, s_reqm, ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 3, d["cacheHitRate"] | "--", ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 4, s_err,  err_1h > SRV_ERR_1H_MAX ? ECAM_AMBER : ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 5, s_resp, resp_ms > SRV_SLOW_MS ? ECAM_AMBER : ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 6, s_mem,  ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_MAIN, 7, s_cpu,  cpu > 80.0f ? ECAM_AMBER : ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_ALT,  0, s_vis,     ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_ALT,  1, s_new,     ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_ALT,  2, s_routes,  ECAM_GREEN);
+    lvgl_set_cell(PAGE_SRV, VIEW_ALT,  3, s_clients, ECAM_GREEN);
+    lvgl_set_trend(trend);
+
+    logTs("SRV", "ok req/min=%d resp=%dms mem=%dMB cpu=%.1f%% err1h=%d", req_min, resp_ms, mem_mb, cpu, err_1h);
 }

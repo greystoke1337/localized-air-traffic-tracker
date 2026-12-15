@@ -12,6 +12,7 @@
 #include "esp_lcd_panel_io.h"
 #include "src/axs15231b/esp_lcd_axs15231b.h"
 #include "i2c_bsp.h"
+#include "config.h"
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -323,15 +324,14 @@ static void create_boot_screen(void)
 static const char *PAGE_CODE[PAGE_COUNT] = { "SRV", "TFC", "WX" };
 static const char *PAGE_NAME[PAGE_COUNT] = { "SERVER", "TRAFFIC", "WEATHER" };
 static const char *VIEW_NAME[PAGE_COUNT][VIEW_COUNT] = {
-    { "", "DETAIL" }, { "", "CLOSEST" }, { "", "DETAIL" },
+    { "", "TREND" }, { "", "CLOSEST" }, { "", "DETAIL" },
 };
 
 /* NULL label = no cell. TFC alt view is the closest-aircraft list instead of a grid. */
 static const char *CELL_LABELS[PAGE_COUNT][VIEW_COUNT][GRID_CELLS] = {
     [PAGE_SRV] = {
-        { "STATUS", "UPTIME", "REQUESTS", "CACHE HIT", "ERRORS 1H", "VISITORS", "ROUTES", "CLIENTS" },
-        { "NEW ROUTES", "CACHE ENTRIES", "ROUTE CACHE", "AIRPORT CACHE",
-          "UPSTREAM", "ROUTE LOOKUPS", "IN FLIGHT", "ERRORS TOTAL" },
+        { "STATUS", "UPTIME", "REQ / MIN", "CACHE HIT", "ERRORS 1H", "RESPONSE", "MEMORY", "CPU" },
+        { NULL },   /* request trend, see build_trend() */
     },
     [PAGE_TFC] = {
         { NULL },   /* flight card, see build_flight() */
@@ -353,6 +353,13 @@ static lv_obj_t *g_list[LIST_ROWS][LIST_COLS];
 enum { FL_CALL, FL_AIRLINE, FL_CAT, FL_TYPE, FL_REG, FL_ROUTE,
        FL_PHASE, FL_SQK, FL_ALT, FL_VS, FL_GS, FL_DIST, FL_COUNT };
 static lv_obj_t *g_fl[FL_COUNT];
+
+#define TREND_X      10
+#define TREND_BASE   (BODY_H - 6)
+#define TREND_MAX_H  96
+#define TREND_BAR_W  6
+static lv_obj_t *g_trend_bar[TREND_POINTS];
+static lv_obj_t *g_trend_peak = NULL;
 static uint32_t  g_hold_until_ms = 0;
 static bool      g_holding       = false;
 static lv_obj_t *g_title  = NULL;
@@ -456,12 +463,38 @@ static void build_flight(lv_obj_t *view)
     g_fl[FL_VS]  = mk_label(view, "", f12, ECAM_GREEN, 1 * CELL_W + 70, 90);
 }
 
+static void build_trend(lv_obj_t *view)
+{
+    const lv_font_t *f12 = &lv_font_montserrat_12;
+    mk_label(view, "REQUESTS / MIN  LAST HOUR", f12, ECAM_CYAN, TREND_X, 4);
+    g_trend_peak = mk_label(view, "PEAK --", f12, ECAM_WHITE, 330, 4);
+    mk_box(view, TREND_X, TREND_BASE, TREND_POINTS * (TREND_BAR_W + 1), 1, 0x404040);
+    for (int i = 0; i < TREND_POINTS; i++) {
+        g_trend_bar[i] = mk_box(view, TREND_X + i * (TREND_BAR_W + 1), TREND_BASE - 1,
+                                TREND_BAR_W, 1, i == TREND_POINTS - 1 ? ECAM_CYAN : ECAM_GREEN);
+    }
+
+    static const char *side_lbl[4] = { "VISITORS", "NEW ROUTES", "ROUTES", "CLIENTS" };
+    mk_box(view, 448, 6, 1, BODY_H - 12, 0x303030);
+    for (int r = 0; r < 4; r++) {
+        int y = 4 + r * 32;
+        mk_label(view, side_lbl[r], f12, ECAM_CYAN, 458, y + 6);
+        lv_obj_t *val = mk_label(view, "--", &lv_font_montserrat_20, ECAM_GREEN, 0, y);
+        lv_obj_set_width(val, 90);
+        lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_pos(val, SCR_W - 100, y);
+        g_cell_val[PAGE_SRV][VIEW_ALT][r] = val;
+    }
+}
+
 static void refresh_chrome(void)
 {
     char title[48];
     if (g_view_idx == VIEW_ALT)
         snprintf(title, sizeof(title), "%s  %s / %s", PAGE_CODE[g_page], PAGE_NAME[g_page],
                  VIEW_NAME[g_page][VIEW_ALT]);
+    else if (g_page == PAGE_WX)
+        snprintf(title, sizeof(title), "%s  %s - %s", PAGE_CODE[g_page], PAGE_NAME[g_page], LOCATION_NAME);
     else
         snprintf(title, sizeof(title), "%s  %s", PAGE_CODE[g_page], PAGE_NAME[g_page]);
     lv_label_set_text(g_title, title);
@@ -585,11 +618,13 @@ static void build_dashboard(lv_obj_t *scr)
         for (int v = 0; v < VIEW_COUNT; v++) {
             bool is_list   = (p == PAGE_TFC && v == VIEW_ALT);
             bool is_flight = (p == PAGE_TFC && v == VIEW_MAIN);
-            if (!is_list && !is_flight && !CELL_LABELS[p][v][0]) { g_view[p][v] = NULL; continue; }
+            bool is_trend  = (p == PAGE_SRV && v == VIEW_ALT);
+            if (!is_list && !is_flight && !is_trend && !CELL_LABELS[p][v][0]) { g_view[p][v] = NULL; continue; }
             lv_obj_t *view = mk_box(body, 0, 0, SCR_W, BODY_H, 0x000000);
             lv_obj_set_style_bg_opa(view, LV_OPA_TRANSP, 0);
             if (is_list)        build_list(view);
             else if (is_flight) build_flight(view);
+            else if (is_trend)  build_trend(view);
             else         build_grid(view, p, v);
             g_view[p][v] = view;
         }
@@ -656,6 +691,24 @@ void lvgl_set_flight(const lvgl_flight_t *f)
     lv_obj_set_style_text_color(g_fl[FL_SQK],   lv_color_hex(f->squawk_rgb), 0);
     lv_obj_set_style_text_color(g_fl[FL_VS],    lv_color_hex(f->vs_rgb), 0);
     lv_obj_set_style_text_color(g_fl[FL_DIST],  lv_color_hex(f->dist_rgb), 0);
+    example_lvgl_unlock();
+}
+
+void lvgl_set_trend(const uint16_t vals[TREND_POINTS])
+{
+    if (!vals || !g_trend_peak) return;
+    uint16_t peak = 0;
+    for (int i = 0; i < TREND_POINTS; i++) if (vals[i] > peak) peak = vals[i];
+    if (!example_lvgl_lock(500)) return;
+    for (int i = 0; i < TREND_POINTS; i++) {
+        int h = peak ? (vals[i] * TREND_MAX_H + peak - 1) / peak : 0;
+        if (h < 1) h = 1;
+        lv_obj_set_height(g_trend_bar[i], h);
+        lv_obj_set_y(g_trend_bar[i], TREND_BASE - h);
+    }
+    char buf[20];
+    snprintf(buf, sizeof(buf), "PEAK %u", peak);
+    lv_label_set_text(g_trend_peak, buf);
     example_lvgl_unlock();
 }
 

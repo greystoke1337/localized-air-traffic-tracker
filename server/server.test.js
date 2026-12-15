@@ -479,6 +479,18 @@ describe('HTTP endpoints', () => {
       assert.ok('errors' in res.body);
       assert.ok('uniqueClients' in res.body);
       assert.ok('cacheEntries' in res.body);
+      assert.equal(res.body.requestsPerMinute.length, 60);
+      assert.equal(typeof res.body.avgResponseMs, 'number');
+      assert.equal(typeof res.body.memoryMB, 'number');
+      assert.equal(typeof res.body.cpuPercent, 'number');
+    });
+
+    it('counts /flights requests in the current minute', async () => {
+      cache.set('0,0,15', { data: { ac: [] }, timestamp: Date.now() });
+      const before = (await get('/stats')).body.requestsPerMinute.at(-1);
+      await get('/flights?lat=0&lon=0&radius=15');
+      const after = (await get('/stats')).body.requestsPerMinute.at(-1);
+      assert.equal(after, before + 1);
     });
   });
 
