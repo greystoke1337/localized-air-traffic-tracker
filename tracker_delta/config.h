@@ -18,5 +18,6 @@
 #define SRV_SLOW_MS               1500    /* avg proxy response above this = DEGRADED */
 #define SRV_ERR_1H_MAX              30    /* errors in the last hour above this = DEGRADED */
 #define MAX_AC_COUNT               100    /* max aircraft to scan in fetchNearest */
+#define SOUND_PAGES                  0    /* 1 = CAB room sound + VIS visualizer pages and the mics */
 
 #endif

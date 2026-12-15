@@ -1,6 +1,6 @@
 # Delta — Waveshare ESP32-S3-Touch-LCD-3.49 (640×172 landscape, LVGL v9)
 
-Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`: status, req/min, cache, errors, response time, memory, CPU; alternate view is a requests-per-minute bar chart for the last hour), TFC (nearest aircraft from `/flights`), WX (`/weather`), SYS (PC stats sent over USB serial by `tools/delta-sys`: CPU/GPU load and temperature, RAM, VRAM, network; alternate view is per-thread CPU load, fan speeds and duty, plus clock, GPU power, disk and uptime; shows NO DATA and drops out of rotation when nothing arrives for 5 s), CAB (room sound level in dB SPL from the ES7210 mics, with peak and 1-minute average; alternate view is 10 minutes of 10 s averages) and VIS (32-band spectrum visualizer; alternate view is a scrolling level envelope). Swipe to change page, tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned. A new aircraft overhead (< 2 km, < 8,000 ft) or an emergency squawk calls up TFC for 20 s (`AUTO_CALL_HOLD_MS`), unless a page is pinned.
+Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`: status, req/min, cache, errors, response time, memory, CPU; alternate view is a requests-per-minute bar chart for the last hour), TFC (nearest aircraft from `/flights`), WX (`/weather`), SYS (PC stats sent over USB serial by `tools/delta-sys`: CPU/GPU load and temperature, RAM, VRAM, network; alternate view is per-thread CPU load, fan speeds and duty, plus clock, GPU power, disk and uptime; shows NO DATA and drops out of rotation when nothing arrives for 5 s), CAB (room sound level in dB SPL from the ES7210 mics, with peak and 1-minute average; alternate view is 10 minutes of 10 s averages) and VIS (32-band spectrum visualizer; alternate view is a scrolling level envelope). CAB and VIS are off by default (`SOUND_PAGES 0` in config.h: no views, tabs or audio task). Swipe to change page (pages slide in over 250 ms, `SLIDE_MS`), tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned. A new aircraft overhead (< 2 km, < 8,000 ft) or an emergency squawk calls up TFC for 20 s (`AUTO_CALL_HOLD_MS`), unless a page is pinned.
 
 ## Build & Flash
 
@@ -122,7 +122,7 @@ All column values initialise to `"--"` until the first successful fetch. On fetc
 | File | Purpose |
 |------|---------|
 | `tracker_delta.ino` | `setup()` / `loop()`, refresh timers as static locals |
-| `config.h` | Location, proxy host, all timing constants, `MAX_AC_COUNT` |
+| `config.h` | Location, proxy host, all timing constants, `MAX_AC_COUNT`, `SOUND_PAGES` |
 | `lookup_tables.h` | Airline and aircraft type names, copied from Echo (keep in step) |
 | `user_config.h` | GPIO pin assignments, LVGL/display hardware config |
 | `lvgl_port.c` / `lvgl_port.h` | LVGL initialisation, page framework, touch handling, rotation timer, `lvgl_set_*()` API |
