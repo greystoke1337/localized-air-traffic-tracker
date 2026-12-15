@@ -1,6 +1,6 @@
 # Delta — Waveshare ESP32-S3-Touch-LCD-3.49 (640×172 landscape, LVGL v9)
 
-Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`: status, req/min, cache, errors, response time, memory, CPU; alternate view is a requests-per-minute bar chart for the last hour), TFC (nearest aircraft from `/flights`), WX (`/weather`), CAB (room sound level in dB SPL from the ES7210 mics, with peak and 1-minute average; alternate view is 10 minutes of 10 s averages) and VIS (32-band spectrum visualizer; alternate view is a scrolling level envelope). Swipe to change page, tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned. A new aircraft overhead (< 2 km, < 8,000 ft) or an emergency squawk calls up TFC for 20 s (`AUTO_CALL_HOLD_MS`), unless a page is pinned.
+Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`: status, req/min, cache, errors, response time, memory, CPU; alternate view is a requests-per-minute bar chart for the last hour), TFC (nearest aircraft from `/flights`), WX (`/weather`), SYS (PC stats sent over USB serial by `tools/delta-sys`: CPU/GPU load and temperature, RAM, VRAM, network; alternate view is per-thread CPU load plus clock, GPU power, disk and uptime; shows NO DATA and drops out of rotation when nothing arrives for 5 s), CAB (room sound level in dB SPL from the ES7210 mics, with peak and 1-minute average; alternate view is 10 minutes of 10 s averages) and VIS (32-band spectrum visualizer; alternate view is a scrolling level envelope). Swipe to change page, tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned. A new aircraft overhead (< 2 km, < 8,000 ft) or an emergency squawk calls up TFC for 20 s (`AUTO_CALL_HOLD_MS`), unless a page is pinned.
 
 ## Build & Flash
 
@@ -20,10 +20,10 @@ Use PowerShell (`tools/serial_monitor.ps1`) or the Arduino IDE Serial Monitor in
 
 ```powershell
 # Monitor (interactive, Ctrl-C to stop):
-.\tools\serial_monitor.ps1 -Port COM8 -Seconds 300
+.\tools\serial_monitor.ps1 -Port COM4 -Seconds 300
 
 # Capture log:
-.\tools\serial_monitor.ps1 -Port COM8 -Seconds 120 | Tee-Object logs/delta-debug.log
+.\tools\serial_monitor.ps1 -Port COM4 -Seconds 120 | Tee-Object logs/delta-debug.log
 ```
 
 Serial commands (type in monitor):
@@ -34,11 +34,12 @@ wifi      SSID, RSSI, IP, MAC
 config    dump all config constants
 diag      heap + wifi + uptime combined
 fetch     trigger fetchNearest() immediately
-page <n>  show page n (0=SRV 1=TFC 2=WX 3=CAB 4=VIS)
+page <n>  show page n (0=SRV 1=TFC 2=WX 3=SYS 4=CAB 5=VIS)
 pin       toggle page pin
 touch     last touch point and its age (check touch mapping)
 snd       current sound level and SPL offset
 cal <db>  calibrate: set the offset so the current reading equals a phone sound meter's dB (saved in NVS)
+sys       PC stats lines received and age of the last one
 state     uptime + heap + wifi status
 restart   reboot device
 help      list all commands
@@ -55,6 +56,14 @@ HWCDC only transmits when a USB host has the port open with DTR asserted.
 `arduino-cli monitor` on Windows opens the port but does not assert DTR → device sees no host → all
 `Serial.print()` calls are silently dropped. PowerShell's `[System.IO.Ports.SerialPort]` sets DTR
 by default and works correctly.
+
+## PC companion (SYS page)
+
+`tools/delta-sys/delta_sys.py` runs hidden on the PC (`pythonw.exe`, started from the Windows Startup folder by `install.ps1`). Once a second it writes one JSON line to Delta's COM port: `{"t":"sys","cpu":..,"cpuT":..,"ghz":..,"gpu":..,"gpuT":..,"gpuW":..,"vramU":..,"vramT":..,"ram":..,"ramU":..,"ramT":..,"disk":..,"dn":..,"up":..,"upH":..,"cores":[..]}`. Missing keys show `--`. GPU stats come from NVML (`nvidia-ml-py`, falling back to `nvidia-smi`); CPU temperature and real clocks need LibreHardwareMonitor running with its Remote Web Server on port 8085, otherwise CPU TEMP shows `--`.
+
+- It finds Delta by probing Espressif USB ports (VID 303A) with `help`, or use `--port COM4`. `--once` prints one message and exits.
+- It holds the COM port, so `build.sh delta ...` creates `~/.delta-sys-pause` while it runs and the app lets go of the port. Create that file by hand before using `serial_monitor.ps1`. Delta's own log output is saved to `%LOCALAPPDATA%\delta-sys\delta-serial.log` while the app runs.
+- On Delta, `pc_stats.ino` runs a serial reader task on core 0 (the loop blocks for seconds during HTTPS fetches). Lines starting with `{` go to `lvgl_set_sys()`; other lines are queued for `checkSerialCmd()` in the loop.
 
 ## Rendering Stack
 
@@ -121,6 +130,7 @@ All column values initialise to `"--"` until the first successful fetch. On fetc
 | `wifi_setup.ino` | `loadWiFiConfig()`, `saveWiFiConfig()`, `connectWiFi()`, `startCaptivePortal()` |
 | `audio.ino` | TCA9554 EXIO7 enable, ES7210 mic codec via vendored `src/codec_board` + `src/esp_codec_dev` (from Waveshare's 08_Audio_Test, board V1), audio task on core 1: RMS → dB SPL, 512-point FFT → 32 log bands. Audio is never stored or sent |
 | `serial_cmd.ino` | `logTs()`, JSON debug commands, `checkSerialCmd()` |
+| `pc_stats.ino` | Serial reader task: PC stats JSON → SYS page, other lines → command queue |
 
 ## Key Constants (config.h)
 

@@ -101,10 +101,10 @@ arduino-cli monitor --port COM7 --config "baudrate=115200"
 
 **Hardware:** Waveshare ESP32-S3-Touch-LCD-3.49 (ESP32-S3 + 3.49" 640×172 QSPI IPS bar display, capacitive touch).
 
-Desk assistant with ECAM-style pages that rotate on their own: proxy server stats, nearest traffic and weather. Swipe or tap the footer tabs to change page, tap a page for its alternate view, hold to pin it. Rendered with LVGL v9 (`lvgl_port.c`). Proxy-only — no direct-API fallback or SD cache, and no heartbeat reporting.
+Desk assistant with ECAM-style pages that rotate on their own: proxy server stats, nearest traffic, weather, PC stats (from the `tools/delta-sys` companion app over USB), room sound level and a music visualizer. Swipe or tap the footer tabs to change page, tap a page for its alternate view, hold to pin it. Rendered with LVGL v9 (`lvgl_port.c`). Proxy-only — no direct-API fallback or SD cache, and no heartbeat reporting.
 
 ```bash
-./build.sh delta         # compile + auto-detect port + upload via USB (COM8)
+./build.sh delta         # compile + upload via USB (COM4)
 ./build.sh delta-compile # compile only
 ```
 

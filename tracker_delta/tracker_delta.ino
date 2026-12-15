@@ -18,6 +18,7 @@ char      boot_status[64]  = "INITIALISING...";
 void setup()
 {
     i2c_master_Init();
+    Serial.setRxBufferSize(2048);
     Serial.begin(115200);
     delay(2000);                        /* wait for host to open port */
     Serial.println("\n[BOOT] step 1 serial ok");     lvgl_port_init();                   /* spawns LVGL task → shows boot screen */
@@ -41,6 +42,7 @@ void setup()
 
     Serial.println("[BOOT] step 5 switching to dashboard");     lvgl_switch_to_dashboard();
     audioInit();
+    serialInInit();
     Serial.println("[BOOT] step 6 fetching weather");     fetchWeather();
     Serial.println("[BOOT] step 7 fetching server");     fetchServer();
     Serial.println("[BOOT] step 8 fetching nearest");     fetchNearest();

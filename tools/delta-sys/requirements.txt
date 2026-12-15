@@ -1,0 +1,3 @@
+psutil>=6.0
+pyserial>=3.5
+nvidia-ml-py>=12.0

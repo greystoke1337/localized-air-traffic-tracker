@@ -45,7 +45,7 @@ FOXTROT_BUILD_DIR="/tmp/overhead-tracker-foxtrot-build"
 DELTA_SKETCH="tracker_delta/tracker_delta.ino"
 DELTA_FQBN="esp32:esp32:esp32s3:PSRAM=opi,USBMode=hwcdc,CDCOnBoot=cdc,PartitionScheme=app3M_fat9M_16MB,FlashSize=16M"
 DELTA_BUILD_DIR="/tmp/overhead-tracker-delta-build"
-DELTA_PORT="${DELTA_PORT:-COM8}"
+DELTA_PORT="${DELTA_PORT:-COM4}"
 LVGL_LIB_ROOT="C:\\Users\\maxim\\OneDrive\\Documents\\Arduino\\libraries\\lvgl"
 GOLF_SKETCH="tracker_golf/tracker_golf.ino"
 GOLF_FQBN="adafruit:samd:adafruit_matrixportal_m4"
@@ -626,7 +626,16 @@ run_foxtrot_proxy_host() {
 }
 
 # ── Delta compile + upload ────────────────────────────────────────────────────
+# The Delta SYS companion (tools/delta-sys) holds the COM port; this file makes it let go.
+DELTA_SYS_PAUSE="$HOME/.delta-sys-pause"
+delta_sys_pause() {
+  touch "$DELTA_SYS_PAUSE"
+  trap 'rm -f "$DELTA_SYS_PAUSE"' EXIT
+  sleep 2
+}
+
 run_delta() {
+  delta_sys_pause
   case "${2:-}" in
     monitor) run_monitor "monitor" "${3:-$DELTA_PORT}" ;;
     log)     run_delta_log "${3:-20}" "${4:-$DELTA_PORT}" ;;
