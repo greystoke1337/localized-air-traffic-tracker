@@ -358,7 +358,66 @@ static lv_obj_t *g_fl[FL_COUNT];
 #define TREND_BASE   (BODY_H - 6)
 #define TREND_MAX_H  96
 #define TREND_BAR_W  6
-static lv_obj_t *g_trend_bar[TREND_POINTS];
+/* Bar graphs are drawn by one object each (LV_EVENT_DRAW_MAIN), not one
+   object per bar: hundreds of boxes exhaust LVGL's fixed 64 KB pool. */
+#define BG_MAX 80
+static lv_obj_t *mk_box(lv_obj_t *parent, int x, int y, int w, int h, uint32_t rgb);
+typedef struct {
+    uint16_t n, bar_w, step;
+    bool     centered;           /* bars grow both ways from the middle */
+    bool     caps;               /* peak marker per bar */
+    int16_t  h[BG_MAX];          /* bar height, px */
+    int16_t  cap[BG_MAX];        /* peak marker height, px */
+    uint32_t color[BG_MAX];
+} bargraph_t;
+
+static void bargraph_draw_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = (lv_obj_t *)lv_event_get_target(e);
+    bargraph_t *g = (bargraph_t *)lv_event_get_user_data(e);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_area_t c;
+    lv_obj_get_coords(obj, &c);
+    int mid = c.y1 + lv_area_get_height(&c) / 2;
+
+    lv_draw_rect_dsc_t d;
+    lv_draw_rect_dsc_init(&d);
+    d.bg_opa = LV_OPA_COVER;
+    for (int i = 0; i < g->n; i++) {
+        lv_area_t a;
+        a.x1 = c.x1 + i * g->step;
+        a.x2 = a.x1 + g->bar_w - 1;
+        int h = g->h[i] < 1 ? 1 : g->h[i];
+        if (g->centered) { a.y1 = mid - h / 2; a.y2 = a.y1 + h - 1; }
+        else             { a.y2 = c.y2;        a.y1 = c.y2 - h + 1; }
+        d.bg_color = lv_color_hex(g->color[i]);
+        lv_draw_rect(layer, &d, &a);
+        if (g->caps && g->cap[i] > 0) {
+            a.y2 = c.y2 - g->cap[i];
+            a.y1 = a.y2 - 1;
+            d.bg_color = lv_color_hex(ECAM_MAGENTA);
+            lv_draw_rect(layer, &d, &a);
+        }
+    }
+}
+
+static lv_obj_t *mk_bargraph(lv_obj_t *parent, bargraph_t *g, int x, int y, int w, int h,
+                             int n, int bar_w, int step, bool centered, bool caps, uint32_t color)
+{
+    g->n = n > BG_MAX ? BG_MAX : n;
+    g->bar_w = bar_w;
+    g->step = step;
+    g->centered = centered;
+    g->caps = caps;
+    for (int i = 0; i < g->n; i++) { g->h[i] = 1; g->cap[i] = 0; g->color[i] = color; }
+    lv_obj_t *o = mk_box(parent, x, y, w, h, 0x000000);
+    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+    lv_obj_add_event_cb(o, bargraph_draw_cb, LV_EVENT_DRAW_MAIN, g);
+    return o;
+}
+
+static bargraph_t g_srv_bg, g_snd_bg, g_spec_bg, g_wave_bg;
+static lv_obj_t  *g_srv_graph = NULL, *g_snd_graph = NULL, *g_spec_graph = NULL, *g_wave_graph = NULL;
 static lv_obj_t *g_trend_peak = NULL;
 static uint32_t  g_hold_until_ms = 0;
 static bool      g_holding       = false;
@@ -469,10 +528,9 @@ static void build_trend(lv_obj_t *view)
     mk_label(view, "REQUESTS / MIN  LAST HOUR", f12, ECAM_CYAN, TREND_X, 4);
     g_trend_peak = mk_label(view, "PEAK --", f12, ECAM_WHITE, 330, 4);
     mk_box(view, TREND_X, TREND_BASE, TREND_POINTS * (TREND_BAR_W + 1), 1, 0x404040);
-    for (int i = 0; i < TREND_POINTS; i++) {
-        g_trend_bar[i] = mk_box(view, TREND_X + i * (TREND_BAR_W + 1), TREND_BASE - 1,
-                                TREND_BAR_W, 1, i == TREND_POINTS - 1 ? ECAM_CYAN : ECAM_GREEN);
-    }
+    g_srv_graph = mk_bargraph(view, &g_srv_bg, TREND_X, TREND_BASE - TREND_MAX_H, TREND_POINTS * (TREND_BAR_W + 1),
+                              TREND_MAX_H, TREND_POINTS, TREND_BAR_W, TREND_BAR_W + 1, false, false, ECAM_GREEN);
+    g_srv_bg.color[TREND_POINTS - 1] = ECAM_CYAN;
 
     static const char *side_lbl[4] = { "VISITORS", "NEW ROUTES", "ROUTES", "CLIENTS" };
     mk_box(view, 448, 6, 1, BODY_H - 12, 0x303030);
@@ -499,9 +557,6 @@ static void build_trend(lv_obj_t *view)
 
 static lv_obj_t *g_db_val = NULL, *g_db_fill = NULL, *g_db_peak = NULL;
 static lv_obj_t *g_db_stats = NULL;
-static lv_obj_t *g_snd_bar[SOUND_TREND];
-static lv_obj_t *g_spec_bar[SPEC_BARS], *g_spec_cap[SPEC_BARS];
-static lv_obj_t *g_wave_bar[WAVE_BARS];
 
 static uint32_t db_color(float db)
 {
@@ -521,11 +576,13 @@ static void build_sound(lv_obj_t *view)
 {
     const lv_font_t *f12 = &lv_font_montserrat_12;
     mk_label(view, "SOUND LEVEL", f12, ECAM_CYAN, 10, 8);
-    g_db_val = mk_label(view, "--", &lv_font_montserrat_20, ECAM_GREEN, 10, 44);
-    lv_obj_set_style_transform_scale(g_db_val, 512, 0);   /* 2x, ECAM big readout */
-    lv_obj_set_style_transform_pivot_x(g_db_val, 0, 0);
-    lv_obj_set_style_transform_pivot_y(g_db_val, 0, 0);
-    mk_label(view, "dB", f12, ECAM_CYAN, 10, 98);
+    /* Boxed ECAM readout. No transform scaling: it would need a layer buffer from LVGL's small pool. */
+    lv_obj_t *box = mk_box(view, 10, 34, 110, 44, 0x000000);
+    lv_obj_set_style_border_width(box, 1, 0);
+    lv_obj_set_style_border_color(box, lv_color_hex(0x606060), 0);
+    g_db_val = mk_label(box, "--", &lv_font_montserrat_20, ECAM_GREEN, 0, 0);
+    lv_obj_align(g_db_val, LV_ALIGN_LEFT_MID, 12, 0);
+    mk_label(box, "dB", f12, ECAM_CYAN, 76, 16);
 
     /* Horizontal meter with ECAM caution / warning bands */
     lv_obj_t *frame = mk_box(view, METER_X - 1, METER_Y - 1, METER_W + 2, METER_H + 2, 0x000000);
@@ -557,25 +614,23 @@ static void build_sound_trend(lv_obj_t *view)
         mk_box(view, 40, y, SOUND_TREND * 9, 1, 0x282828);
         mk_label(view, buf, &lv_font_montserrat_12, ECAM_WHITE, 10, y - 7);
     }
-    for (int i = 0; i < SOUND_TREND; i++)
-        g_snd_bar[i] = mk_box(view, 40 + i * 9, TREND_BASE - 1, 8, 1, ECAM_GREEN);
+    g_snd_graph = mk_bargraph(view, &g_snd_bg, 40, TREND_BASE - TREND_MAX_H, SOUND_TREND * 9, TREND_MAX_H,
+                              SOUND_TREND, 8, 9, false, false, 0x303030);
 }
 
 static void build_spectrum(lv_obj_t *view)
 {
     const int w = SCR_W / SPEC_BARS;
-    for (int i = 0; i < SPEC_BARS; i++) {
-        g_spec_bar[i] = mk_box(view, i * w + 2, BODY_H - 2, w - 4, 1, ECAM_GREEN);
-        g_spec_cap[i] = mk_box(view, i * w + 2, BODY_H - 4, w - 4, 2, ECAM_MAGENTA);
-    }
+    g_spec_graph = mk_bargraph(view, &g_spec_bg, 2, 4, SCR_W - 4, BODY_H - 6,
+                               SPEC_BARS, w - 4, w, false, true, ECAM_GREEN);
 }
 
 static void build_wave(lv_obj_t *view)
 {
     const int w = SCR_W / WAVE_BARS;
     mk_box(view, 0, BODY_H / 2, SCR_W, 1, 0x303030);
-    for (int i = 0; i < WAVE_BARS; i++)
-        g_wave_bar[i] = mk_box(view, i * w + 1, BODY_H / 2, w - 2, 1, ECAM_CYAN);
+    g_wave_graph = mk_bargraph(view, &g_wave_bg, 1, 4, SCR_W - 2, BODY_H - 8,
+                               WAVE_BARS, w - 2, w, true, false, ECAM_CYAN);
 }
 
 static void refresh_chrome(void)
@@ -797,12 +852,9 @@ void lvgl_set_trend(const uint16_t vals[TREND_POINTS])
     uint16_t peak = 0;
     for (int i = 0; i < TREND_POINTS; i++) if (vals[i] > peak) peak = vals[i];
     if (!example_lvgl_lock(500)) return;
-    for (int i = 0; i < TREND_POINTS; i++) {
-        int h = peak ? (vals[i] * TREND_MAX_H + peak - 1) / peak : 0;
-        if (h < 1) h = 1;
-        lv_obj_set_height(g_trend_bar[i], h);
-        lv_obj_set_y(g_trend_bar[i], TREND_BASE - h);
-    }
+    for (int i = 0; i < TREND_POINTS; i++)
+        g_srv_bg.h[i] = peak ? (vals[i] * TREND_MAX_H + peak - 1) / peak : 1;
+    lv_obj_invalidate(g_srv_graph);
     char buf[20];
     snprintf(buf, sizeof(buf), "PEAK %u", peak);
     lv_label_set_text(g_trend_peak, buf);
@@ -828,51 +880,44 @@ void lvgl_set_sound(float db, float peak_db, float avg_db)
 
 void lvgl_set_sound_trend(const float vals[SOUND_TREND])
 {
-    if (!vals || !g_snd_bar[0]) return;
+    if (!vals || !g_snd_graph) return;
     if (!example_lvgl_lock(50)) return;
     for (int i = 0; i < SOUND_TREND; i++) {
         float v = vals[i];
         int h = v <= DB_MIN ? 1 : (int)((v - DB_MIN) / (DB_MAX - DB_MIN) * TREND_MAX_H);
-        if (h > TREND_MAX_H) h = TREND_MAX_H;
-        if (h < 1) h = 1;
-        lv_obj_set_height(g_snd_bar[i], h);
-        lv_obj_set_y(g_snd_bar[i], TREND_BASE - h);
-        lv_obj_set_style_bg_color(g_snd_bar[i], lv_color_hex(v > 0 ? db_color(v) : 0x303030), 0);
+        g_snd_bg.h[i] = h > TREND_MAX_H ? TREND_MAX_H : h;
+        g_snd_bg.color[i] = v > 0 ? db_color(v) : 0x303030;
     }
+    lv_obj_invalidate(g_snd_graph);
     example_lvgl_unlock();
 }
 
 void lvgl_set_spectrum(const float bars[SPEC_BARS], const float peaks[SPEC_BARS])
 {
-    if (!bars || !peaks || !g_spec_bar[0]) return;
+    if (!bars || !peaks || !g_spec_graph) return;
     if (!example_lvgl_lock(5)) return;
-    const int max_h = BODY_H - 8;
+    const int max_h = BODY_H - 10;
     for (int i = 0; i < SPEC_BARS; i++) {
-        float v = bars[i] < 0 ? 0 : (bars[i] > 1 ? 1 : bars[i]);
+        float v  = bars[i]  < 0 ? 0 : (bars[i]  > 1 ? 1 : bars[i]);
         float pk = peaks[i] < 0 ? 0 : (peaks[i] > 1 ? 1 : peaks[i]);
-        int h = (int)(v * max_h);
-        if (h < 1) h = 1;
-        lv_obj_set_height(g_spec_bar[i], h);
-        lv_obj_set_y(g_spec_bar[i], BODY_H - 2 - h);
-        lv_obj_set_style_bg_color(g_spec_bar[i],
-            lv_color_hex(v > 0.85f ? ECAM_RED : v > 0.65f ? ECAM_AMBER : ECAM_GREEN), 0);
-        lv_obj_set_y(g_spec_cap[i], BODY_H - 4 - (int)(pk * max_h));
+        g_spec_bg.h[i]     = (int16_t)(v * max_h);
+        g_spec_bg.cap[i]   = (int16_t)(pk * max_h) + 2;
+        g_spec_bg.color[i] = v > 0.85f ? ECAM_RED : v > 0.65f ? ECAM_AMBER : ECAM_GREEN;
     }
+    lv_obj_invalidate(g_spec_graph);
     example_lvgl_unlock();
 }
 
 void lvgl_set_wave(const float env[WAVE_BARS])
 {
-    if (!env || !g_wave_bar[0]) return;
+    if (!env || !g_wave_graph) return;
     if (!example_lvgl_lock(5)) return;
-    const int half = BODY_H / 2 - 4;
+    const int max_h = BODY_H - 10;
     for (int i = 0; i < WAVE_BARS; i++) {
         float v = env[i] < 0 ? 0 : (env[i] > 1 ? 1 : env[i]);
-        int h = (int)(v * half);
-        if (h < 1) h = 1;
-        lv_obj_set_height(g_wave_bar[i], h * 2);
-        lv_obj_set_y(g_wave_bar[i], BODY_H / 2 - h);
+        g_wave_bg.h[i] = (int16_t)(v * max_h);
     }
+    lv_obj_invalidate(g_wave_graph);
     example_lvgl_unlock();
 }
 
