@@ -850,13 +850,34 @@ const stats = {
   uniqueClients: new Set(),
 };
 
-/* Rolling 60-minute error counter — one bucket per minute */
+/* Rolling 60-minute error and /flights request counters — one bucket per minute */
 const errorBuckets = new Array(60).fill(0);
+const requestBuckets = new Array(60).fill(0);
 let errorBucketIdx = 0;
+
+/* Response times of the last 100 requests, and CPU use over the last minute */
+const responseTimes = [];
+let cpuPercent = 0;
+let lastCpu = process.cpuUsage();
+let lastCpuAt = Date.now();
+
 setInterval(() => {
   errorBucketIdx = (errorBucketIdx + 1) % 60;
   errorBuckets[errorBucketIdx] = 0;
+  requestBuckets[errorBucketIdx] = 0;
+  const cpu = process.cpuUsage(lastCpu);
+  const elapsedUs = (Date.now() - lastCpuAt) * 1000;
+  cpuPercent = elapsedUs > 0 ? ((cpu.user + cpu.system) / elapsedUs) * 100 : 0;
+  lastCpu = process.cpuUsage();
+  lastCpuAt = Date.now();
 }, 60_000);
+
+/* Oldest-first per-minute request counts; the last entry is the minute in progress */
+function requestsPerMinute() {
+  const out = [];
+  for (let i = 1; i <= 60; i++) out.push(requestBuckets[(errorBucketIdx + i) % 60]);
+  return out;
+}
 
 // ── Request log (last 100 entries) ──────────────────────────────────
 const requestLog = [];
@@ -1047,6 +1068,15 @@ const ALLOWED_ORIGINS = [
   'https://www.overheadtracker.com',
   'https://greystoke1337.github.io',
 ];
+app.use((req, res, next) => {
+  const t0 = process.hrtime.bigint();
+  res.on('finish', () => {
+    responseTimes.push(Number(process.hrtime.bigint() - t0) / 1e6);
+    if (responseTimes.length > 100) responseTimes.shift();
+  });
+  next();
+});
+
 app.use((req, res, next) => {
   const origin = req.get('origin');
   if (ALLOWED_ORIGINS.includes(origin)) {
@@ -1373,6 +1403,7 @@ app.get('/flights', async (req, res) => {
   const hit  = cache.get(key);
 
   stats.totalRequests++;
+  requestBuckets[errorBucketIdx]++;
   stats.peakHour[new Date().getHours()]++;
   if (stats.uniqueClients.size < MAX_UNIQUE_CLIENTS) stats.uniqueClients.add(client);
 
@@ -1493,6 +1524,12 @@ app.get('/stats', (req, res) => {
     activeRoutes:   routeSem.active,
     inFlightKeys:   inFlight.size,
     apiCooldowns:   Object.fromEntries([...apiCooldowns].map(([k, v]) => [k, Math.max(0, Math.ceil((v - Date.now()) / 1000))])),
+    requestsPerMinute: requestsPerMinute(),
+    avgResponseMs:  responseTimes.length
+      ? Math.round(responseTimes.reduce((a, b) => a + b, 0) / responseTimes.length)
+      : 0,
+    memoryMB:       Math.round(process.memoryUsage().rss / 1048576),
+    cpuPercent:     Math.round(cpuPercent * 10) / 10,
   });
 });
 

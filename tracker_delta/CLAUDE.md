@@ -1,6 +1,6 @@
 # Delta — Waveshare ESP32-S3-Touch-LCD-3.49 (640×172 landscape, LVGL v9)
 
-Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`), TFC (nearest aircraft from `/flights`), WX (`/weather`). Swipe to change page, tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned. A new aircraft overhead (< 2 km, < 8,000 ft) or an emergency squawk calls up TFC for 20 s (`AUTO_CALL_HOLD_MS`), unless a page is pinned.
+Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`: status, req/min, cache, errors, response time, memory, CPU; alternate view is a requests-per-minute bar chart for the last hour), TFC (nearest aircraft from `/flights`), WX (`/weather`). Swipe to change page, tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned. A new aircraft overhead (< 2 km, < 8,000 ft) or an emergency squawk calls up TFC for 20 s (`AUTO_CALL_HOLD_MS`), unless a page is pinned.
 
 ## Build & Flash
 
@@ -122,6 +122,7 @@ All column values initialise to `"--"` until the first successful fetch. On fetc
 | `TZ_INFO` | Sydney POSIX TZ | Header clock (NTP) |
 | `WEATHER_REFRESH_MS` | 300000 | Weather re-fetch interval (5 min) |
 | `SERVER_REFRESH_MS` | 10000 | Proxy server stats interval |
+| `SRV_SLOW_MS` / `SRV_ERR_1H_MAX` | 1500 / 30 | Above either, SRV shows DEGRADED and the memo cautions |
 | `NEAREST_REFRESH_MS` | 10000 | Nearest aircraft interval |
 | `PORTAL_TIMEOUT_MS` | 300000 | Captive portal auto-restart timeout |
 | `MAX_AC_COUNT` | 100 | Max aircraft scanned in `fetchNearest()` |

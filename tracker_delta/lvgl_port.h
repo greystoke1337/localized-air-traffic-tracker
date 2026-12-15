@@ -22,6 +22,7 @@ enum { VIEW_MAIN, VIEW_ALT, VIEW_COUNT };
 #define GRID_CELLS 8   /* 4 columns x 2 rows */
 #define LIST_ROWS  4
 #define LIST_COLS  5
+#define TREND_POINTS 60   /* requests per minute, last hour */
 
 void lvgl_port_init(void);
 void lvgl_switch_to_dashboard(void);
@@ -35,6 +36,7 @@ typedef struct {
 } lvgl_flight_t;
 
 void lvgl_set_flight(const lvgl_flight_t *f);
+void lvgl_set_trend(const uint16_t vals[TREND_POINTS]);   /* oldest first */
 /* Jump to a page and hold it for hold_ms before rotation resumes (ignored when pinned) */
 void lvgl_auto_call(int page, uint32_t hold_ms);
 void lvgl_set_list_row(int row, const char *cols[LIST_COLS], uint32_t rgb);

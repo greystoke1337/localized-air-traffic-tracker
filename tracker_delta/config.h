@@ -15,6 +15,8 @@
 #define NEAREST_REFRESH_MS       10000UL  /* 10 seconds */
 #define PORTAL_TIMEOUT_MS       300000UL  /* 5-minute captive portal timeout */
 #define AUTO_CALL_HOLD_MS        20000UL  /* TFC auto page call hold time */
+#define SRV_SLOW_MS               1500    /* avg proxy response above this = DEGRADED */
+#define SRV_ERR_1H_MAX              30    /* errors in the last hour above this = DEGRADED */
 #define MAX_AC_COUNT               100    /* max aircraft to scan in fetchNearest */
 
 #endif
