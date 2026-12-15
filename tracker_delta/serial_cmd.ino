@@ -13,7 +13,7 @@ void logTs(const char *tag, const char *fmt, ...) {
 
 static void cmdHelp() {
   Serial.println("{\"cmd\":\"help\",\"commands\":[\"help\",\"heap\",\"state\",\"wifi\","
-                 "\"config\",\"diag\",\"fetch\",\"page <n>\",\"pin\",\"touch\",\"restart\"]}");
+                 "\"config\",\"diag\",\"fetch\",\"page <n>\",\"pin\",\"touch\",\"snd\",\"cal <db>\",\"restart\"]}");
 }
 
 static void cmdHeap() {
@@ -91,6 +91,20 @@ static void cmdTouch() {
   Serial.printf("{\"cmd\":\"touch\",\"x\":%d,\"y\":%d,\"age_ms\":%lu}\n", x, y, (unsigned long)age);
 }
 
+static void cmdSnd() {
+  Serial.printf("{\"cmd\":\"snd\",\"db\":%.1f,\"offset\":%.1f}\n", audioLevelDb(), audioSplOffset());
+}
+
+static void cmdCal(const String &input) {
+  float actual = input.substring(4).toFloat();
+  if (actual < 20 || actual > 120) {
+    Serial.println("{\"cmd\":\"cal\",\"ok\":false,\"message\":\"give the phone meter reading, 20-120 dB\"}");
+    return;
+  }
+  audioCalibrate(actual);
+  Serial.printf("{\"cmd\":\"cal\",\"ok\":true,\"offset\":%.1f}\n", audioSplOffset());
+}
+
 void checkSerialCmd() {
   if (!Serial.available()) return;
   String input = Serial.readStringUntil('\n');
@@ -110,6 +124,8 @@ void checkSerialCmd() {
   else if (input.startsWith("page ")) cmdPage(input);
   else if (input == "pin")     cmdPin();
   else if (input == "touch")   cmdTouch();
+  else if (input == "snd")     cmdSnd();
+  else if (input.startsWith("cal ")) cmdCal(input);
   else if (input == "restart") {
     Serial.println("{\"cmd\":\"restart\",\"ok\":true}");
     Serial.println(">>>CMD_END<<<");

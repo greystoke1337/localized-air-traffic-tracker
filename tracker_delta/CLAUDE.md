@@ -1,6 +1,6 @@
 # Delta — Waveshare ESP32-S3-Touch-LCD-3.49 (640×172 landscape, LVGL v9)
 
-Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`: status, req/min, cache, errors, response time, memory, CPU; alternate view is a requests-per-minute bar chart for the last hour), TFC (nearest aircraft from `/flights`), WX (`/weather`). Swipe to change page, tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned. A new aircraft overhead (< 2 km, < 8,000 ft) or an emergency squawk calls up TFC for 20 s (`AUTO_CALL_HOLD_MS`), unless a page is pinned.
+Desk assistant with ECAM-style pages that rotate every 15 s: SRV (proxy `/stats`: status, req/min, cache, errors, response time, memory, CPU; alternate view is a requests-per-minute bar chart for the last hour), TFC (nearest aircraft from `/flights`), WX (`/weather`), CAB (room sound level in dB SPL from the ES7210 mics, with peak and 1-minute average; alternate view is 10 minutes of 10 s averages) and VIS (32-band spectrum visualizer; alternate view is a scrolling level envelope). Swipe to change page, tap the page body for its alternate view, hold 0.8 s to pin the page, tap a footer tab to jump. Rotation resumes 60 s after the last touch unless pinned. A new aircraft overhead (< 2 km, < 8,000 ft) or an emergency squawk calls up TFC for 20 s (`AUTO_CALL_HOLD_MS`), unless a page is pinned.
 
 ## Build & Flash
 
@@ -34,9 +34,11 @@ wifi      SSID, RSSI, IP, MAC
 config    dump all config constants
 diag      heap + wifi + uptime combined
 fetch     trigger fetchNearest() immediately
-page <n>  show page n (0=SRV 1=TFC 2=WX)
+page <n>  show page n (0=SRV 1=TFC 2=WX 3=CAB 4=VIS)
 pin       toggle page pin
 touch     last touch point and its age (check touch mapping)
+snd       current sound level and SPL offset
+cal <db>  calibrate: set the offset so the current reading equals a phone sound meter's dB (saved in NVS)
 state     uptime + heap + wifi status
 restart   reboot device
 help      list all commands
@@ -44,7 +46,7 @@ help      list all commands
 
 Serial output format: `[uptime_s.ms][TAG] message`
 
-Tags: `BOOT`, `WIFI`, `WX`, `NEAR`, `SRV`, `SYS`
+Tags: `BOOT`, `WIFI`, `WX`, `NEAR`, `SRV`, `SND`, `SYS`
 
 ### Why arduino-cli monitor fails
 
@@ -62,6 +64,12 @@ Delta uses **LVGL v9** via `lvgl_port.c` — not TFT_eSPI or LovyanGFX.
 - UI updates go through `lvgl_set_cell()`, `lvgl_set_list_row()` and `lvgl_set_memo()` in `lvgl_port.h`, using the `ECAM_*` colours defined there
 - Pages, views and cell labels are tables at the top of the dashboard section of `lvgl_port.c` (`PAGE_CODE`, `CELL_LABELS`). Each view is a 4×2 grid of cyan label over green value, except TFC: its main view is an Echo-style flight card (`build_flight()`, filled by `lvgl_set_flight()`) and its alternate view a 4-row closest-aircraft list
 - Do NOT call LVGL APIs directly from `.ino` files — always go through the port layer
+
+## Audio
+
+- One I2S port in TDM mode shared by the ES8311 (speaker, unused) and ES7210 (mics), set up by Waveshare's `codec_board` with board type `S3_LCD_3_49`: MCLK 7, BCLK 15, WS 46, mic data 6, speaker data 45, codecs on I2C0 (47/48) at 0x40 (ES7210) and 0x18 (ES8311). EXIO7 on the TCA9554 (0x20) powers the audio path.
+- Mic gain is 24 dB, so 0 dBFS ≈ 96 dB SPL before calibration. `cal <db>` adjusts the offset against a phone meter.
+- The audio task only pushes to LVGL for the page on screen, and uses a 5 ms lock timeout so it never stalls rendering.
 
 ## Network / JSON Pattern
 
@@ -111,6 +119,7 @@ All column values initialise to `"--"` until the first successful fetch. On fetc
 | `lvgl_port.c` / `lvgl_port.h` | LVGL initialisation, page framework, touch handling, rotation timer, `lvgl_set_*()` API |
 | `network.ino` | `fetchWeather()`, `fetchNearest()`, `fetchServer()`; static JsonDocs; callsign filter; header memo (faults, emergency squawks) |
 | `wifi_setup.ino` | `loadWiFiConfig()`, `saveWiFiConfig()`, `connectWiFi()`, `startCaptivePortal()` |
+| `audio.ino` | TCA9554 EXIO7 enable, ES7210 mic codec via vendored `src/codec_board` + `src/esp_codec_dev` (from Waveshare's 08_Audio_Test, board V1), audio task on core 1: RMS → dB SPL, 512-point FFT → 32 log bands. Audio is never stored or sent |
 | `serial_cmd.ino` | `logTs()`, JSON debug commands, `checkSerialCmd()` |
 
 ## Key Constants (config.h)

@@ -40,6 +40,7 @@ void setup()
     }
 
     Serial.println("[BOOT] step 5 switching to dashboard");     lvgl_switch_to_dashboard();
+    audioInit();
     Serial.println("[BOOT] step 6 fetching weather");     fetchWeather();
     Serial.println("[BOOT] step 7 fetching server");     fetchServer();
     Serial.println("[BOOT] step 8 fetching nearest");     fetchNearest();

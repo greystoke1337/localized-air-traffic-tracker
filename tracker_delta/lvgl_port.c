@@ -321,10 +321,10 @@ static void create_boot_screen(void)
 #define TAP_PX         20
 #define PIN_PRESS_MS   800
 
-static const char *PAGE_CODE[PAGE_COUNT] = { "SRV", "TFC", "WX" };
-static const char *PAGE_NAME[PAGE_COUNT] = { "SERVER", "TRAFFIC", "WEATHER" };
+static const char *PAGE_CODE[PAGE_COUNT] = { "SRV", "TFC", "WX", "CAB", "VIS" };
+static const char *PAGE_NAME[PAGE_COUNT] = { "SERVER", "TRAFFIC", "WEATHER", "ROOM SOUND", "VISUALIZER" };
 static const char *VIEW_NAME[PAGE_COUNT][VIEW_COUNT] = {
-    { "", "TREND" }, { "", "CLOSEST" }, { "", "DETAIL" },
+    { "", "TREND" }, { "", "CLOSEST" }, { "", "DETAIL" }, { "", "LAST 10 MIN" }, { "", "LEVEL" },
 };
 
 /* NULL label = no cell. TFC alt view is the closest-aircraft list instead of a grid. */
@@ -487,6 +487,97 @@ static void build_trend(lv_obj_t *view)
     }
 }
 
+/* ── Sound pages ─────────────────────────────────────────────────────────── */
+#define DB_MIN        30.0f
+#define DB_MAX       100.0f
+#define METER_X      250
+#define METER_W      370
+#define METER_Y       40
+#define METER_H       22
+#define DB_CAUTION    70.0f
+#define DB_WARNING    85.0f
+
+static lv_obj_t *g_db_val = NULL, *g_db_fill = NULL, *g_db_peak = NULL;
+static lv_obj_t *g_db_stats = NULL;
+static lv_obj_t *g_snd_bar[SOUND_TREND];
+static lv_obj_t *g_spec_bar[SPEC_BARS], *g_spec_cap[SPEC_BARS];
+static lv_obj_t *g_wave_bar[WAVE_BARS];
+
+static uint32_t db_color(float db)
+{
+    if (db >= DB_WARNING) return ECAM_RED;
+    if (db >= DB_CAUTION) return ECAM_AMBER;
+    return ECAM_GREEN;
+}
+
+static int db_to_x(float db)
+{
+    if (db < DB_MIN) db = DB_MIN;
+    if (db > DB_MAX) db = DB_MAX;
+    return (int)((db - DB_MIN) / (DB_MAX - DB_MIN) * METER_W);
+}
+
+static void build_sound(lv_obj_t *view)
+{
+    const lv_font_t *f12 = &lv_font_montserrat_12;
+    mk_label(view, "SOUND LEVEL", f12, ECAM_CYAN, 10, 8);
+    g_db_val = mk_label(view, "--", &lv_font_montserrat_20, ECAM_GREEN, 10, 44);
+    lv_obj_set_style_transform_scale(g_db_val, 512, 0);   /* 2x, ECAM big readout */
+    lv_obj_set_style_transform_pivot_x(g_db_val, 0, 0);
+    lv_obj_set_style_transform_pivot_y(g_db_val, 0, 0);
+    mk_label(view, "dB", f12, ECAM_CYAN, 10, 98);
+
+    /* Horizontal meter with ECAM caution / warning bands */
+    lv_obj_t *frame = mk_box(view, METER_X - 1, METER_Y - 1, METER_W + 2, METER_H + 2, 0x000000);
+    lv_obj_set_style_border_width(frame, 1, 0);
+    lv_obj_set_style_border_color(frame, lv_color_hex(0x606060), 0);
+    mk_box(view, METER_X + db_to_x(DB_CAUTION), METER_Y + METER_H + 3,
+           db_to_x(DB_WARNING) - db_to_x(DB_CAUTION), 3, ECAM_AMBER);
+    mk_box(view, METER_X + db_to_x(DB_WARNING), METER_Y + METER_H + 3,
+           METER_W - db_to_x(DB_WARNING), 3, ECAM_RED);
+    g_db_fill = mk_box(view, METER_X, METER_Y, 1, METER_H, ECAM_GREEN);
+    g_db_peak = mk_box(view, METER_X, METER_Y - 4, 3, METER_H + 8, ECAM_MAGENTA);
+    for (int d = 40; d <= 100; d += 20) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%d", d);
+        int x = METER_X + db_to_x((float)d);
+        mk_box(view, x, METER_Y + METER_H + 8, 1, 5, 0x909090);
+        mk_label(view, buf, f12, ECAM_WHITE, x - 8, METER_Y + METER_H + 14);
+    }
+    g_db_stats = mk_label(view, "PEAK --   AVG 1 MIN --", f12, ECAM_GREEN, METER_X, 104);
+}
+
+static void build_sound_trend(lv_obj_t *view)
+{
+    mk_label(view, "SOUND LEVEL dB  10 S AVERAGES", &lv_font_montserrat_12, ECAM_CYAN, 10, 4);
+    for (int d = 40; d <= 100; d += 20) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%d", d);
+        int y = TREND_BASE - (int)((d - DB_MIN) / (DB_MAX - DB_MIN) * TREND_MAX_H);
+        mk_box(view, 40, y, SOUND_TREND * 9, 1, 0x282828);
+        mk_label(view, buf, &lv_font_montserrat_12, ECAM_WHITE, 10, y - 7);
+    }
+    for (int i = 0; i < SOUND_TREND; i++)
+        g_snd_bar[i] = mk_box(view, 40 + i * 9, TREND_BASE - 1, 8, 1, ECAM_GREEN);
+}
+
+static void build_spectrum(lv_obj_t *view)
+{
+    const int w = SCR_W / SPEC_BARS;
+    for (int i = 0; i < SPEC_BARS; i++) {
+        g_spec_bar[i] = mk_box(view, i * w + 2, BODY_H - 2, w - 4, 1, ECAM_GREEN);
+        g_spec_cap[i] = mk_box(view, i * w + 2, BODY_H - 4, w - 4, 2, ECAM_MAGENTA);
+    }
+}
+
+static void build_wave(lv_obj_t *view)
+{
+    const int w = SCR_W / WAVE_BARS;
+    mk_box(view, 0, BODY_H / 2, SCR_W, 1, 0x303030);
+    for (int i = 0; i < WAVE_BARS; i++)
+        g_wave_bar[i] = mk_box(view, i * w + 1, BODY_H / 2, w - 2, 1, ECAM_CYAN);
+}
+
 static void refresh_chrome(void)
 {
     char title[48];
@@ -619,12 +710,18 @@ static void build_dashboard(lv_obj_t *scr)
             bool is_list   = (p == PAGE_TFC && v == VIEW_ALT);
             bool is_flight = (p == PAGE_TFC && v == VIEW_MAIN);
             bool is_trend  = (p == PAGE_SRV && v == VIEW_ALT);
-            if (!is_list && !is_flight && !is_trend && !CELL_LABELS[p][v][0]) { g_view[p][v] = NULL; continue; }
+            bool is_sound  = (p == PAGE_CAB || p == PAGE_VIS);
+            if (!is_list && !is_flight && !is_trend && !is_sound && !CELL_LABELS[p][v][0]) {
+                g_view[p][v] = NULL;
+                continue;
+            }
             lv_obj_t *view = mk_box(body, 0, 0, SCR_W, BODY_H, 0x000000);
             lv_obj_set_style_bg_opa(view, LV_OPA_TRANSP, 0);
             if (is_list)        build_list(view);
             else if (is_flight) build_flight(view);
             else if (is_trend)  build_trend(view);
+            else if (p == PAGE_CAB) { if (v == VIEW_MAIN) build_sound(view); else build_sound_trend(view); }
+            else if (p == PAGE_VIS) { if (v == VIEW_MAIN) build_spectrum(view); else build_wave(view); }
             else         build_grid(view, p, v);
             g_view[p][v] = view;
         }
@@ -711,6 +808,75 @@ void lvgl_set_trend(const uint16_t vals[TREND_POINTS])
     lv_label_set_text(g_trend_peak, buf);
     example_lvgl_unlock();
 }
+
+void lvgl_set_sound(float db, float peak_db, float avg_db)
+{
+    if (!g_db_val) return;
+    if (!example_lvgl_lock(5)) return;
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%.0f", db);
+    lv_label_set_text(g_db_val, buf);
+    lv_obj_set_style_text_color(g_db_val, lv_color_hex(db_color(db)), 0);
+    int w = db_to_x(db);
+    lv_obj_set_width(g_db_fill, w < 1 ? 1 : w);
+    lv_obj_set_style_bg_color(g_db_fill, lv_color_hex(db_color(db)), 0);
+    lv_obj_set_x(g_db_peak, METER_X + db_to_x(peak_db) - 1);
+    snprintf(buf, sizeof(buf), "PEAK %.0f   AVG 1 MIN %.0f", peak_db, avg_db);
+    lv_label_set_text(g_db_stats, buf);
+    example_lvgl_unlock();
+}
+
+void lvgl_set_sound_trend(const float vals[SOUND_TREND])
+{
+    if (!vals || !g_snd_bar[0]) return;
+    if (!example_lvgl_lock(50)) return;
+    for (int i = 0; i < SOUND_TREND; i++) {
+        float v = vals[i];
+        int h = v <= DB_MIN ? 1 : (int)((v - DB_MIN) / (DB_MAX - DB_MIN) * TREND_MAX_H);
+        if (h > TREND_MAX_H) h = TREND_MAX_H;
+        if (h < 1) h = 1;
+        lv_obj_set_height(g_snd_bar[i], h);
+        lv_obj_set_y(g_snd_bar[i], TREND_BASE - h);
+        lv_obj_set_style_bg_color(g_snd_bar[i], lv_color_hex(v > 0 ? db_color(v) : 0x303030), 0);
+    }
+    example_lvgl_unlock();
+}
+
+void lvgl_set_spectrum(const float bars[SPEC_BARS], const float peaks[SPEC_BARS])
+{
+    if (!bars || !peaks || !g_spec_bar[0]) return;
+    if (!example_lvgl_lock(5)) return;
+    const int max_h = BODY_H - 8;
+    for (int i = 0; i < SPEC_BARS; i++) {
+        float v = bars[i] < 0 ? 0 : (bars[i] > 1 ? 1 : bars[i]);
+        float pk = peaks[i] < 0 ? 0 : (peaks[i] > 1 ? 1 : peaks[i]);
+        int h = (int)(v * max_h);
+        if (h < 1) h = 1;
+        lv_obj_set_height(g_spec_bar[i], h);
+        lv_obj_set_y(g_spec_bar[i], BODY_H - 2 - h);
+        lv_obj_set_style_bg_color(g_spec_bar[i],
+            lv_color_hex(v > 0.85f ? ECAM_RED : v > 0.65f ? ECAM_AMBER : ECAM_GREEN), 0);
+        lv_obj_set_y(g_spec_cap[i], BODY_H - 4 - (int)(pk * max_h));
+    }
+    example_lvgl_unlock();
+}
+
+void lvgl_set_wave(const float env[WAVE_BARS])
+{
+    if (!env || !g_wave_bar[0]) return;
+    if (!example_lvgl_lock(5)) return;
+    const int half = BODY_H / 2 - 4;
+    for (int i = 0; i < WAVE_BARS; i++) {
+        float v = env[i] < 0 ? 0 : (env[i] > 1 ? 1 : env[i]);
+        int h = (int)(v * half);
+        if (h < 1) h = 1;
+        lv_obj_set_height(g_wave_bar[i], h * 2);
+        lv_obj_set_y(g_wave_bar[i], BODY_H / 2 - h);
+    }
+    example_lvgl_unlock();
+}
+
+int lvgl_current_view(void) { return g_view_idx; }
 
 void lvgl_auto_call(int page, uint32_t hold_ms)
 {

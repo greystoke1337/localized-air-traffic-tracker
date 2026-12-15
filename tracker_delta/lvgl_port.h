@@ -16,13 +16,16 @@ extern "C" {
 #define ECAM_MAGENTA  0xFF50FF
 #define ECAM_GREY     0x707070
 
-enum { PAGE_SRV, PAGE_TFC, PAGE_WX, PAGE_COUNT };
+enum { PAGE_SRV, PAGE_TFC, PAGE_WX, PAGE_CAB, PAGE_VIS, PAGE_COUNT };
 enum { VIEW_MAIN, VIEW_ALT, VIEW_COUNT };
 
 #define GRID_CELLS 8   /* 4 columns x 2 rows */
 #define LIST_ROWS  4
 #define LIST_COLS  5
 #define TREND_POINTS 60   /* requests per minute, last hour */
+#define SOUND_TREND  60   /* 10 s averages, last 10 minutes */
+#define SPEC_BARS    32   /* visualizer spectrum bands */
+#define WAVE_BARS    80   /* visualizer level history */
 
 void lvgl_port_init(void);
 void lvgl_switch_to_dashboard(void);
@@ -39,6 +42,14 @@ void lvgl_set_flight(const lvgl_flight_t *f);
 void lvgl_set_trend(const uint16_t vals[TREND_POINTS]);   /* oldest first */
 /* Jump to a page and hold it for hold_ms before rotation resumes (ignored when pinned) */
 void lvgl_auto_call(int page, uint32_t hold_ms);
+
+/* Sound pages. Levels are dB SPL; spectrum and wave values are 0..1.
+   These try the LVGL lock briefly and skip the frame if it is busy. */
+void lvgl_set_sound(float db, float peak_db, float avg_db);
+void lvgl_set_sound_trend(const float vals[SOUND_TREND]);
+void lvgl_set_spectrum(const float bars[SPEC_BARS], const float peaks[SPEC_BARS]);
+void lvgl_set_wave(const float env[WAVE_BARS]);
+int  lvgl_current_view(void);
 void lvgl_set_list_row(int row, const char *cols[LIST_COLS], uint32_t rgb);
 void lvgl_set_memo(const char *text, uint32_t rgb);
 
